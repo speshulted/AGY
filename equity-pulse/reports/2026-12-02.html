@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Equity Pulse Daily Research Dashboard — 2026-12-02</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --card: #162033;
+      --border: #24324a;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --long: #10b981;
+      --short: #f43f5e;
+      --warn: #f59e0b;
+      --accent: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: radial-gradient(circle at top right, #172554 0%, var(--bg) 42%);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap { max-width: 1220px; margin: 0 auto; padding: 28px 20px 64px; }
+    header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start;
+      gap: 16px; margin-bottom: 22px; border-bottom: 1px solid var(--border); padding-bottom: 18px;
+    }
+    h1 { margin: 0; font-size: 1.75rem; letter-spacing: -0.02em; }
+    .subtitle { color: var(--muted); font-size: 0.92rem; margin-top: 4px; }
+    .mood-pill {
+      padding: 6px 12px; border-radius: 999px; font-size: 0.78rem; font-weight: 700; letter-spacing: 0.04em;
+    }
+    .mood-choppy { background: rgba(245, 158, 11, 0.16); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.45); }
+    .mood-steady { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.45); }
+    .date-nav { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    .date-chip {
+      text-decoration: none; color: var(--muted); background: var(--panel); border: 1px solid var(--border);
+      padding: 4px 10px; border-radius: 8px; font-size: 0.8rem;
+    }
+    .date-chip.active { color: #fff; border-color: var(--accent); background: rgba(56, 189, 248, 0.15); }
+
+    .kpi-row {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 14px; margin-bottom: 22px;
+    }
+    .kpi {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 16px;
+    }
+    .kpi-lbl { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.05em; }
+    .kpi-val { font-size: 1.65rem; font-weight: 800; margin-top: 4px; }
+    .kpi-long { color: var(--long); }
+    .kpi-short { color: var(--short); }
+    .kpi-accent { color: var(--accent); }
+
+    .panel {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 16px;
+      padding: 20px; margin-bottom: 22px;
+    }
+    .panel h2 { margin: 0 0 12px; font-size: 1.15rem; }
+    .split-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 18px; }
+
+    .gauge-track {
+      height: 10px; border-radius: 999px; background: #1e293b; overflow: hidden; margin: 10px 0 14px;
+    }
+    .gauge-fill { height: 100%; background: linear-gradient(90deg, #38bdf8, #10b981); }
+
+    .filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
+    .filter-btn {
+      background: var(--panel); color: var(--text); border: 1px solid var(--border);
+      padding: 7px 14px; border-radius: 10px; cursor: pointer; font-weight: 600; font-size: 0.85rem;
+    }
+    .filter-btn.active { background: var(--accent); color: #0b1120; border-color: var(--accent); }
+
+    .section-title {
+      font-size: 1.25rem; margin: 26px 0 14px; display: flex; align-items: center; gap: 10px;
+    }
+    .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+    .dot-long { background: var(--long); }
+    .dot-short { background: var(--short); }
+
+    .cards-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(350px, 1fr)); gap: 18px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 18px;
+      display: flex; flex-direction: column; gap: 12px;
+    }
+    .card-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+    .ticker { margin: 6px 0 0; font-size: 1.45rem; letter-spacing: 0.02em; }
+    .badge {
+      display: inline-block; padding: 3px 9px; border-radius: 6px; font-size: 0.72rem; font-weight: 800; letter-spacing: 0.04em;
+    }
+    .badge-long { background: rgba(16, 185, 129, 0.18); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.45); }
+    .badge-short { background: rgba(244, 63, 94, 0.18); color: #fda4af; border: 1px solid rgba(244, 63, 94, 0.45); }
+    .bucket-pill { color: var(--muted); font-size: 0.78rem; margin-left: 6px; }
+    .rr-box { text-align: right; background: rgba(15, 23, 42, 0.7); padding: 8px 12px; border-radius: 10px; border: 1px solid var(--border); }
+    .rr-val { font-size: 1.15rem; font-weight: 800; color: var(--accent); }
+    .rr-lbl { font-size: 0.7rem; color: var(--muted); }
+
+    .plain-box {
+      background: rgba(56, 189, 248, 0.08); border-left: 3px solid var(--accent);
+      padding: 10px 12px; border-radius: 8px;
+    }
+    .plain-title { font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--accent); font-weight: 700; margin-bottom: 4px; }
+    .plain-box p { margin: 0; font-size: 0.9rem; color: #e2e8f0; }
+
+    .ladder-svg, .chart-svg { width: 100%; height: auto; display: block; }
+    .metrics-grid {
+      display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px;
+      background: rgba(15, 23, 42, 0.55); border-radius: 10px; padding: 10px 12px;
+    }
+    .m-lbl { display: block; font-size: 0.72rem; color: var(--muted); }
+    .drivers, .counter, .risk-flag { font-size: 0.85rem; color: #cbd5e1; }
+    .risk-flag {
+      background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35);
+      color: #fde68a; padding: 8px 10px; border-radius: 8px;
+    }
+    .options-box {
+      background: rgba(15, 23, 42, 0.65); border: 1px solid var(--border);
+      border-radius: 10px; padding: 9px 12px; font-size: 0.82rem; color: #cbd5e1;
+    }
+    .opt-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 4px; }
+    .opt-title { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); font-weight: 700; }
+    .opt-pill { padding: 2px 8px; border-radius: 999px; font-size: 0.7rem; font-weight: 700; }
+    .opt-bull { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; }
+    .opt-bear { background: rgba(244, 63, 94, 0.16); color: #fda4af; }
+    .opt-neut { background: rgba(148, 163, 184, 0.16); color: #cbd5e1; }
+    .opt-top { margin-top: 4px; color: var(--accent); font-size: 0.78rem; }
+    .playbook-box {
+      background: rgba(16, 185, 129, 0.06); border: 1px solid rgba(56, 189, 248, 0.35);
+      border-radius: 10px; padding: 10px 12px; font-size: 0.82rem; color: #e2e8f0;
+    }
+    .pb-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 6px; }
+    .pb-title { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); font-weight: 700; }
+    .pb-veh { font-size: 0.74rem; color: #fcd34d; font-weight: 600; }
+    .pb-strikes {
+      display: inline-block; background: rgba(56, 189, 248, 0.14); color: #7dd3fc;
+      padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 0.78rem; margin-bottom: 6px;
+    }
+    .pb-steps { margin: 4px 0 0; padding-left: 16px; display: flex; flex-direction: column; gap: 4px; color: #cbd5e1; }
+    .sec-links { display: flex; flex-wrap: wrap; gap: 8px; }
+    .sec-link {
+      color: var(--accent); font-size: 0.8rem; text-decoration: none;
+      border: 1px solid rgba(56, 189, 248, 0.35); padding: 3px 9px; border-radius: 6px;
+    }
+    .empty-card {
+      background: var(--panel); border: 1px dashed var(--border); border-radius: 14px;
+      padding: 18px; color: var(--muted); font-size: 0.9rem;
+    }
+
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+    th, td { padding: 9px 10px; border-bottom: 1px solid var(--border); text-align: left; }
+    th { color: var(--muted); font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.04em; }
+    .verdict { padding: 2px 8px; border-radius: 6px; font-weight: 700; font-size: 0.75rem; }
+    .verdict-ok { background: rgba(16, 185, 129, 0.18); color: #6ee7b7; }
+    .verdict-bad { background: rgba(244, 63, 94, 0.18); color: #fda4af; }
+    .verdict-wait { background: rgba(148, 163, 184, 0.18); color: #cbd5e1; }
+    .muted { color: var(--muted); margin: 0; font-size: 0.9rem; }
+    .rej-list { margin: 0; padding-left: 18px; color: var(--muted); font-size: 0.86rem; columns: 2; }
+    footer { margin-top: 34px; color: var(--muted); font-size: 0.8rem; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>Equity Pulse — Daily Research Dashboard</h1>
+        <div class="subtitle">Run Date: <strong>2026-12-02</strong> · Strictly Research-Only · Deterministic Metrics Verified</div>
+        <div class="date-nav"><a class="date-chip active" href="2026-12-02.html">2026-12-02</a><a class="date-chip " href="2026-12-01.html">2026-12-01</a><a class="date-chip " href="2026-11-30.html">2026-11-30</a><a class="date-chip " href="2026-11-27.html">2026-11-27</a><a class="date-chip " href="2026-11-25.html">2026-11-25</a><a class="date-chip " href="2026-11-24.html">2026-11-24</a><a class="date-chip " href="2026-11-23.html">2026-11-23</a><a class="date-chip " href="2026-11-20.html">2026-11-20</a></div>
+      </div>
+      <span class="mood-pill mood-choppy">CHOPPY REGIME</span>
+    </header>
+
+    <section class="kpi-row">
+      <div class="kpi"><div class="kpi-lbl">Investing (Long)</div><div class="kpi-val kpi-long">3</div></div>
+      <div class="kpi"><div class="kpi-lbl">Short Setups</div><div class="kpi-val kpi-short">0</div></div>
+      <div class="kpi"><div class="kpi-lbl">Prior-Day Hit Rate</div><div class="kpi-val kpi-accent">Pending</div></div>
+      <div class="kpi"><div class="kpi-lbl">Profit Factor</div><div class="kpi-val">—</div></div>
+      <div class="kpi"><div class="kpi-lbl">Universe Checked</div><div class="kpi-val">120</div></div>
+    </section>
+
+    <div class="split-2">
+      <section class="panel">
+        <h2>Plain-English Market Mood</h2>
+        <p style="margin:0; color:#e2e8f0;">Small-cap stocks (IWM) are trading below their 50-day trend—choppy regime, be selective.</p>
+        <div style="margin-top:14px;">
+          <div class="kpi-lbl">Prior-Day Accuracy Summary</div>
+          <div class="gauge-track"><div class="gauge-fill" style="width:0.0%"></div></div>
+          <p class="muted">3 recommendations from 2026-12-01 are logged and awaiting next-day closing prices to grade.</p>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Candidate Score Comparison</h2>
+        <svg class="chart-svg" viewBox="0 0 420 114" role="img" aria-label="Candidate Score Comparison"><text x="6" y="29" fill="#cbd5e1" font-size="11" font-weight="600">SN (LONG)</text><rect x="118" y="17" width="260" height="16" rx="4" fill="#1e293b"/><rect x="118" y="17" width="234.0" height="16" rx="4" fill="#10b981"/><text x="386" y="29" fill="#f8fafc" font-size="11" font-weight="600">90</text><text x="6" y="59" fill="#cbd5e1" font-size="11" font-weight="600">VSTS (LONG)</text><rect x="118" y="47" width="260" height="16" rx="4" fill="#1e293b"/><rect x="118" y="47" width="202.1" height="16" rx="4" fill="#10b981"/><text x="386" y="59" fill="#f8fafc" font-size="11" font-weight="600">78</text><text x="6" y="89" fill="#cbd5e1" font-size="11" font-weight="600">APC (LONG)</text><rect x="118" y="77" width="260" height="16" rx="4" fill="#1e293b"/><rect x="118" y="77" width="218.4" height="16" rx="4" fill="#10b981"/><text x="386" y="89" fill="#f8fafc" font-size="11" font-weight="600">84</text></svg>
+      </section>
+    </div>
+
+    <section class="panel">
+      <h2>Prior-Day Recommendation Accuracy Review</h2>
+      <div class="table-wrap"><table><thead><tr><th>Ticker</th><th>Side</th><th>Bucket</th><th>Ref Price</th><th>Next Close</th><th>Signed Return</th><th>Verdict</th><th>Status</th></tr></thead><tbody><tr><td><strong>FCNCA</strong></td><td>LONG</td><td>B1</td><td>$2237.14</td><td>Pending</td><td>Pending</td><td><span class="verdict verdict-wait">PENDING</span></td><td>OPEN</td></tr><tr><td><strong>AMRC</strong></td><td>LONG</td><td>B3</td><td>$21.99</td><td>Pending</td><td>Pending</td><td><span class="verdict verdict-wait">PENDING</span></td><td>OPEN</td></tr><tr><td><strong>HUBG</strong></td><td>SHORT</td><td>B1</td><td>$21.74</td><td>Pending</td><td>Pending</td><td><span class="verdict verdict-wait">PENDING</span></td><td>OPEN</td></tr></tbody></table></div>
+    </section>
+
+    <div class="filters" role="group" aria-label="Filter recommendations">
+      <button class="filter-btn active" onclick="filterCards('ALL', this)">All (3)</button>
+      <button class="filter-btn" onclick="filterCards('LONG', this)">Investing Long (3)</button>
+      <button class="filter-btn" onclick="filterCards('SHORT', this)">Shorts (0)</button>
+    </div>
+
+    <h2 class="section-title"><span class="dot dot-long"></span> Investing Recommendations (Long)</h2>
+    <section class="cards-grid" id="long-grid">
+    <article class="card" data-side="LONG" data-bucket="1">
+      <div class="card-top">
+        <div>
+          <span class="badge badge-long">INVESTING LONG</span>
+          <span class="bucket-pill">Bucket 1 · 1-5d</span>
+          <h3 class="ticker">SN</h3>
+        </div>
+        <div class="rr-box">
+          <div class="rr-val">2.20x</div>
+          <div class="rr-lbl">Reward / Risk</div>
+        </div>
+      </div>
+
+      <div class="plain-box">
+        <div class="plain-title">Plain-English Takeaway</div>
+        <p>SharkNinja broke out to a fresh multi-month high on nearly eight times its normal daily trading activity as index funds bought shares ahead of the company joining the S&amp;P 500 large-company index before trading opens on December 2. The company also launched its new Shark Jet hair styler on December 1 after strong third-quarter sales growth, and the stock sits in a steady uptrend with 70 days until its next earnings report. This plan targets $2.20 of upside for every $1.00 risked, though buyers should not chase above the entry range because one-time index buying can fade right after the stock enters the index. Because options quotes are thinly traded, regular stock shares offer cleaner pricing than call options.</p>
+      </div>
+
+      <svg class="ladder-svg" viewBox="0 0 400 72" role="img" aria-label="Price Risk Reward Ladder"><line x1="24" y1="36" x2="376" y2="36" stroke="#334155" stroke-width="6" stroke-linecap="round"/><line x1="48.3" y1="36" x2="143.1" y2="36" stroke="#64748b" stroke-width="8" stroke-linecap="round"/><line x1="143.1" y1="36" x2="351.7" y2="36" stroke="#10b981" stroke-width="8" stroke-linecap="round"/><circle cx="48.3" cy="36" r="6" fill="#ef4444" stroke="#0f172a" stroke-width="2"/><circle cx="143.1" cy="36" r="6" fill="#f8fafc" stroke="#0f172a" stroke-width="2"/><circle cx="351.7" cy="36" r="6" fill="#10b981" stroke="#0f172a" stroke-width="2"/><text x="48.3" y="18" text-anchor="middle" fill="#fca5a5" font-size="10" font-weight="600">Stop $228.54</text><text x="143.1" y="62" text-anchor="middle" fill="#e2e8f0" font-size="10" font-weight="700">Ref $240.42</text><text x="351.7" y="18" text-anchor="middle" fill="#6ee7b7" font-size="10" font-weight="600">Target $266.56</text></svg>
+
+      <div class="metrics-grid">
+        <div><span class="m-lbl">Ref Price</span><strong>$240.42</strong></div>
+        <div><span class="m-lbl">Entry Zone</span><strong>$238.02–$242.82</strong></div>
+        <div><span class="m-lbl">Market Cap</span><strong>$33.88B</strong></div>
+        <div><span class="m-lbl">RVOL (20d)</span><strong>7.66x</strong></div>
+      </div>
+
+      <div class="options-box"><div class="opt-head"><span class="opt-title">Options Flow &amp; Chain</span><span class="opt-pill opt-neut">NEUTRAL · Thin/Wide</span></div><div class="opt-meta">P/C Vol <strong>1.13</strong> · Calls <strong>1,495</strong> / Puts <strong>1,684</strong> · ATM IV <strong>3.9%</strong> · Spread <strong>N/A</strong></div></div>
+      <div class="playbook-box"><div class="pb-head"><span class="pb-title">How to Lay This Call Trade (Educational Blueprint)</span><span class="pb-veh">Prefer stock shares; if using options, use a strict Limit Bull Call Spread</span></div><div class="pb-strikes">Buy $240 Call / Sell $270 Call · Exp 2026-12-18</div><ul class="pb-steps"><li>1. Choose Shares vs. Options: Caution: options on this stock are thinly traded (light trading volume or wide quotes). Buying or shorting stock shares gives cleaner pricing. If you still place an option trade, never use a Market Order.</li><li>2. Pick Side &amp; Expiration: Because this setup profits when the stock rises, use a Call (Bull Call Spread or Long Call). Pick expiration 2026-12-18 (gives at least 2–6 weeks so a slow move does not expire worthless).</li><li>3. Select Strikes: Single Call: Buy to Open the $240 Call (recent midpoint ~$8.50/share, or ~$850 per 1-contract lot). Or for lower cost and less time decay (Bull Call Spread): Buy to Open the $240 Call and Sell to Open the $270 Call in one combined spread order (estimated net cost ~$720 per spread to make up to ~$2,280).</li><li>4. Place a Limit Order: Enter only while the stock trades inside $238.02–$242.82. Set a Limit Order near the middle of the current bid and ask price (never a Market Order).</li><li>5. Exit Rules &amp; Sizing: Sell to Close to take profits near $266.56 (or at 50%–75% of max spread profit). Sell to Close to cut losses if the stock closes below $228.54. Size your trade so losing 100% of the option cost stays within your dollar risk limit.</li></ul></div>
+
+      <div class="drivers"><strong>Drivers:</strong> `RVOL20=7.66x` (`7.6574`; `avg_dollar_vol_20d: $577,247,215.35`, `avg_vol_20d: 2,513,150`); `Close &gt; SMA50 &gt; SMA200` (`$240.42 &gt; $203.49 &gt; $153.3731`; `SMA20 $225.1115`, `EMA20 $223.7456`); `55d breakout close` (`$240.42 &gt; high_55d $238.99` and `high_20d $238.99`; `high_52w $240.71`); `gap_pct: 0.0013` (`prev_close $235.70`); `ATR14 $9.5064`, `atr_extension: 1.6103`; `float_shares: 86,361,841`; `days_to_earnings: 70`; `score: 90.0`.</div>
+      
+      <div class="counter"><strong>How This Fails (Invalidation):</strong> A daily close below `$228.54` breaks below the 20-day moving average zone (`$225.11`) and reverses the S&amp;P 500 inclusion breakout. Post-index-inclusion volume exhaustion (`atr_extension: 1.6103`) in a choppy broader market (`IWM` below 50-day SMA) could trigger sharp mean reversion.</div>
+      <div class="sec-links"><a class="sec-link" href="https://www.sec.gov/Archives/edgar/data/1957132/000090883426000581/xslF345X06/form4.xml" target="_blank" rel="noopener">SEC Filing 1</a> <a class="sec-link" href="https://www.sec.gov/Archives/edgar/data/1957132/000090883426000580/xslF345X06/form4.xml" target="_blank" rel="noopener">SEC Filing 2</a></div>
+    </article>
+    
+    <article class="card" data-side="LONG" data-bucket="1">
+      <div class="card-top">
+        <div>
+          <span class="badge badge-long">INVESTING LONG</span>
+          <span class="bucket-pill">Bucket 1 · 1-5d</span>
+          <h3 class="ticker">VSTS</h3>
+        </div>
+        <div class="rr-box">
+          <div class="rr-val">2.20x</div>
+          <div class="rr-lbl">Reward / Risk</div>
+        </div>
+      </div>
+
+      <div class="plain-box">
+        <div class="plain-title">Plain-English Takeaway</div>
+        <p>Vestis jumped above its recent two-month ceiling on nearly triple normal daily trading activity after reporting quarterly sales growth for the first time in more than two years. The workplace uniform and supplies provider also generated strong free cash flow, paid down debt, and appointed a seasoned Chief Accounting Officer effective December 2. The plan targets $2.20 of upside for every $1.00 risked, though the stock already jumped sharply on earnings day, so waiting inside the entry range is essential. Regular stock shares give cleaner fills than thinly traded call options.</p>
+      </div>
+
+      <svg class="ladder-svg" viewBox="0 0 400 72" role="img" aria-label="Price Risk Reward Ladder"><line x1="24" y1="36" x2="376" y2="36" stroke="#334155" stroke-width="6" stroke-linecap="round"/><line x1="48.3" y1="36" x2="143.1" y2="36" stroke="#64748b" stroke-width="8" stroke-linecap="round"/><line x1="143.1" y1="36" x2="351.7" y2="36" stroke="#10b981" stroke-width="8" stroke-linecap="round"/><circle cx="48.3" cy="36" r="6" fill="#ef4444" stroke="#0f172a" stroke-width="2"/><circle cx="143.1" cy="36" r="6" fill="#f8fafc" stroke="#0f172a" stroke-width="2"/><circle cx="351.7" cy="36" r="6" fill="#10b981" stroke="#0f172a" stroke-width="2"/><text x="48.3" y="18" text-anchor="middle" fill="#fca5a5" font-size="10" font-weight="600">Stop $14.98</text><text x="143.1" y="62" text-anchor="middle" fill="#e2e8f0" font-size="10" font-weight="700">Ref $15.78</text><text x="351.7" y="18" text-anchor="middle" fill="#6ee7b7" font-size="10" font-weight="600">Target $17.54</text></svg>
+
+      <div class="metrics-grid">
+        <div><span class="m-lbl">Ref Price</span><strong>$15.78</strong></div>
+        <div><span class="m-lbl">Entry Zone</span><strong>$15.62–$15.94</strong></div>
+        <div><span class="m-lbl">Market Cap</span><strong>$2.09B</strong></div>
+        <div><span class="m-lbl">RVOL (20d)</span><strong>2.77x</strong></div>
+      </div>
+
+      <div class="options-box"><div class="opt-head"><span class="opt-title">Options Flow &amp; Chain</span><span class="opt-pill opt-bull">BULLISH · Thin/Wide</span></div><div class="opt-meta">P/C Vol <strong>0.58</strong> · Calls <strong>187</strong> / Puts <strong>109</strong> · ATM IV <strong>4.7%</strong> · Spread <strong>N/A</strong></div></div>
+      <div class="playbook-box"><div class="pb-head"><span class="pb-title">How to Lay This Call Trade (Educational Blueprint)</span><span class="pb-veh">Prefer stock shares; if using options, use a strict Limit Bull Call Spread</span></div><div class="pb-strikes">Buy $15 Call / Sell $17.5 Call · Exp 2026-12-18</div><ul class="pb-steps"><li>1. Choose Shares vs. Options: Caution: options on this stock are thinly traded (light trading volume or wide quotes). Buying or shorting stock shares gives cleaner pricing. If you still place an option trade, never use a Market Order.</li><li>2. Pick Side &amp; Expiration: Because this setup profits when the stock rises, use a Call (Bull Call Spread or Long Call). Pick expiration 2026-12-18 (gives at least 2–6 weeks so a slow move does not expire worthless).</li><li>3. Select Strikes: Single Call: Buy to Open the $15 Call (recent midpoint ~$1.10/share, or ~$110 per 1-contract lot). Or for lower cost and less time decay (Bull Call Spread): Buy to Open the $15 Call and Sell to Open the $17.5 Call in one combined spread order (estimated net cost ~$95 per spread to make up to ~$155).</li><li>4. Place a Limit Order: Enter only while the stock trades inside $15.62–$15.94. Set a Limit Order near the middle of the current bid and ask price (never a Market Order).</li><li>5. Exit Rules &amp; Sizing: Sell to Close to take profits near $17.54 (or at 50%–75% of max spread profit). Sell to Close to cut losses if the stock closes below $14.98. Size your trade so losing 100% of the option cost stays within your dollar risk limit.</li></ul></div>
+
+      <div class="drivers"><strong>Drivers:</strong> `RVOL20=2.77x` (`2.7735`; `avg_dollar_vol_20d: $17,132,318.40`, `avg_vol_20d: 1,183,220`); `Close &gt; SMA50 &gt; SMA200` (`$15.78 &gt; $14.2946 &gt; $12.2086`; `SMA20 $14.356`, `EMA20 $14.4979`); `55d breakout close` (`$15.78 &gt; high_55d $15.43` and `high_20d $15.19`; `high_52w $16.90`); `gap_pct: 0.0253` (`+2.53%` from `prev_close $14.61`); `ATR14 $0.6412`, `atr_extension: 2.2208`; `float_shares: 111,215,826`; `days_to_earnings: 57`; `score: 77.73`.</div>
+      
+      <div class="counter"><strong>How This Fails (Invalidation):</strong> A close below `$14.98` fills the earnings gap (`prev_close $14.61` / `high_20d $15.19`) and invalidates the post-earnings breakout. Because the stock is stretched `+2.22` ATR units above its 20-day EMA (`$14.50`), post-earnings profit-taking or worries over flat-to-3% FY27 revenue guidance in a choppy market (`IWM &lt; SMA50`) could push shares back into the prior range.</div>
+      <div class="sec-links"><a class="sec-link" href="https://www.sec.gov/Archives/edgar/data/1967649/000162828026076329/vsts-20261124.htm" target="_blank" rel="noopener">SEC Filing 1</a></div>
+    </article>
+    
+    <article class="card" data-side="LONG" data-bucket="2">
+      <div class="card-top">
+        <div>
+          <span class="badge badge-long">INVESTING LONG</span>
+          <span class="bucket-pill">Bucket 2 · 2-8w</span>
+          <h3 class="ticker">APC</h3>
+        </div>
+        <div class="rr-box">
+          <div class="rr-val">2.51x</div>
+          <div class="rr-lbl">Reward / Risk</div>
+        </div>
+      </div>
+
+      <div class="plain-box">
+        <div class="plain-title">Plain-English Takeaway</div>
+        <p>Three separate company insiders at ARKO Petroleum—two board directors and the General Counsel—bought $402,040 of stock on the open market with their own money over three consecutive days in late November, outside of automatic trading plans. Their purchases followed strong third-quarter results, raised full-year profit guidance, a $0.50 quarterly dividend, and the closing of a Great Lakes fuel-supply acquisition. The stock is trying to stabilize above its recent one-month average prices after a longer downtrend and targets $2.51 of upside for every $1.00 risked, using regular stock shares only because no listed options exist.</p>
+      </div>
+
+      <svg class="ladder-svg" viewBox="0 0 400 72" role="img" aria-label="Price Risk Reward Ladder"><line x1="24" y1="36" x2="376" y2="36" stroke="#334155" stroke-width="6" stroke-linecap="round"/><line x1="48.3" y1="36" x2="134.7" y2="36" stroke="#64748b" stroke-width="8" stroke-linecap="round"/><line x1="134.7" y1="36" x2="351.7" y2="36" stroke="#10b981" stroke-width="8" stroke-linecap="round"/><circle cx="48.3" cy="36" r="6" fill="#ef4444" stroke="#0f172a" stroke-width="2"/><circle cx="134.7" cy="36" r="6" fill="#f8fafc" stroke="#0f172a" stroke-width="2"/><circle cx="351.7" cy="36" r="6" fill="#10b981" stroke="#0f172a" stroke-width="2"/><text x="48.3" y="18" text-anchor="middle" fill="#fca5a5" font-size="10" font-weight="600">Stop $13.38</text><text x="134.7" y="62" text-anchor="middle" fill="#e2e8f0" font-size="10" font-weight="700">Ref $14.81</text><text x="351.7" y="18" text-anchor="middle" fill="#6ee7b7" font-size="10" font-weight="600">Target $18.40</text></svg>
+
+      <div class="metrics-grid">
+        <div><span class="m-lbl">Ref Price</span><strong>$14.81</strong></div>
+        <div><span class="m-lbl">Entry Zone</span><strong>$14.59–$15.03</strong></div>
+        <div><span class="m-lbl">Market Cap</span><strong>$704.5M</strong></div>
+        <div><span class="m-lbl">RVOL (20d)</span><strong>0.92x</strong></div>
+      </div>
+
+      <div class="options-box"><div class="opt-title">Options Flow &amp; Chain</div><div class="opt-meta">`has_options: false` | Bias `NONE` | No listed options chain available (`source: unavailable`; `options_liquid: false`).</div></div>
+      <div class="playbook-box"><div class="pb-head"><span class="pb-title">How to Lay This Call Trade (Educational Blueprint)</span><span class="pb-veh">Stock shares only (no listed options found)</span></div><ul class="pb-steps"><li>Buy or short stock shares inside $14.59–$15.03 (no listed options exist).</li><li>Exit for a loss if the stock closes below $13.38; take profits near $18.40.</li></ul></div>
+
+      <div class="drivers"><strong>Drivers:</strong> `Insider cluster: 3 buyers totaling $402,040 (non-10b5-1)`; `RVOL20=0.92x` (`0.9224`; `avg_dollar_vol_20d: $2,696,959.01`, `avg_vol_20d: 190,690`); `Close &gt; EMA20 &gt; SMA20` (`$14.81 &gt; $14.458 &gt; $14.301`), below `SMA50 $15.2514` and `SMA200 $18.1363` (`has_lower_high_under_sma50: true`, `stabilizing_rs: true`); `52w range $11.98 - $21.72`; `ATR14 $0.7171`, `atr_extension: 0.7098`; `float_shares: 12,520,007`; `enterprise_value: $1,491,240,064`; `days_to_earnings: 117`; `score: 84.0`.</div>
+      <div class="risk-flag"><strong>Risk Flag:</strong> Days to earnings: 117</div>
+      <div class="counter"><strong>How This Fails (Invalidation):</strong> A daily close below `$13.38` breaks beneath the recent insider-buying zone (`$12.15–$13.95`) and resumes the broader downtrend (`has_lower_high_under_sma50: true`, `SMA200 $18.14`). With `enterprise_value` (`$1.49B`) more than double `market_cap` (`$704.5M`) after borrowing `~$200M` on credit lines to close USPP, integration hiccups, fuel-margin compression, or failure to reclaim `SMA50` (`$15.25`) in a choppy market would invalidate the swing recovery.</div>
+      <div class="sec-links"><a class="sec-link" href="https://www.sec.gov/Archives/edgar/data/2080921/000119312526472324/xslF345X06/ownership.xml" target="_blank" rel="noopener">SEC Filing 1</a> <a class="sec-link" href="https://www.sec.gov/Archives/edgar/data/2080921/000119312526472323/xslF345X06/ownership.xml" target="_blank" rel="noopener">SEC Filing 2</a> <a class="sec-link" href="https://www.sec.gov/Archives/edgar/data/2080921/000119312526468657/xslF345X06/ownership.xml" target="_blank" rel="noopener">SEC Filing 3</a></div>
+    </article>
+    </section>
+
+    <h2 class="section-title"><span class="dot dot-short"></span> Short Recommendations</h2>
+    <section class="cards-grid" id="short-grid"><div class="empty-card">No Short recommendations passed all strict thresholds in this scan.</div></section>
+
+    <section class="panel" style="margin-top:26px;">
+      <h2>Filtered &amp; Blocklisted Tickers</h2>
+      <p class="muted">No tickers were rejected by blocklist/liquidity filters in this snapshot.</p>
+    </section>
+
+    <footer>
+      Equity Pulse Research Agent · Research-only dashboard generated from <code>reports/2026-12-02.md</code> and <code>data/candidates_2026-12-02.json</code>.
+    </footer>
+  </div>
+
+  <script>
+    function filterCards(side, btn) {
+      document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      document.querySelectorAll('.card').forEach(el => {
+        el.style.display = (side === 'ALL' || el.dataset.side === side) ? 'flex' : 'none';
+      });
+    }
+  </script>
+</body>
+</html>

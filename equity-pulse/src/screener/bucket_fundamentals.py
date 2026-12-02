@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from src.config import UniverseConfig
+from src.ingest.options_flow import build_options_playbook
 
 
 def _build_fundamental_levels(direction: str, close: float, min_rr: float = 2.0) -> dict[str, float]:
@@ -34,6 +35,7 @@ def score_bucket_3(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
     sec = record.get("sec", {})
     fund = sec.get("fundamentals", {})
     dilution = sec.get("dilution", {})
+    options_flow = record.get("options_flow") or {}
 
     ticker = str(record["ticker"]).upper()
     close = market.get("close")
@@ -123,7 +125,27 @@ def score_bucket_3(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
                 ]
             )
 
+        long_warnings: list[str] = []
+        if options_flow.get("unusual_call_flow"):
+            reasons.append(
+                f"Options flow confirmation: bullish call flow (P/C vol {options_flow.get('put_call_volume_ratio')})"
+            )
+        if options_flow.get("unusual_put_flow"):
+            long_warnings.append(
+                f"BEARISH OPTIONS FLOW DIVERGENCE: elevated put flow (P/C vol {options_flow.get('put_call_volume_ratio')})."
+            )
+
         levels = _build_fundamental_levels("LONG", close, cfg.min_reward_risk_ratio)
+        playbook = build_options_playbook(
+            "LONG",
+            "1-6m+",
+            levels["ref_price"],
+            levels["entry_low"],
+            levels["entry_high"],
+            levels["stop_price"],
+            levels["target_price"],
+            options_flow,
+        )
         candidates.append(
             {
                 "ticker": ticker,
@@ -136,10 +158,12 @@ def score_bucket_3(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
                 "rvol_20d": round(market.get("rvol_20d") or 0.0, 2),
                 "is_micro_cap": is_micro_cap,
                 "reasons": reasons,
-                "warnings": [],
+                "warnings": long_warnings,
                 "sec_urls": sec.get("sec_urls", []),
                 "fundamentals": fund,
                 "metrics": market,
+                "options_flow": options_flow,
+                "options_playbook": playbook,
                 **levels,
             }
         )
@@ -178,7 +202,26 @@ def score_bucket_3(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
             else:
                 warnings.append("UNCONSTRAINED S-3 OVERHANG (public float >= $75M).")
 
+        if options_flow.get("unusual_put_flow"):
+            reasons.append(
+                f"Options flow confirmation: bearish put flow (P/C vol {options_flow.get('put_call_volume_ratio')})"
+            )
+        if options_flow.get("unusual_call_flow"):
+            warnings.append(
+                f"BULLISH CALL FLOW SQUEEZE RISK: elevated call flow (P/C vol {options_flow.get('put_call_volume_ratio')})."
+            )
+
         levels = _build_fundamental_levels("SHORT", close, cfg.min_reward_risk_ratio)
+        playbook = build_options_playbook(
+            "SHORT",
+            "1-6m+",
+            levels["ref_price"],
+            levels["entry_low"],
+            levels["entry_high"],
+            levels["stop_price"],
+            levels["target_price"],
+            options_flow,
+        )
         candidates.append(
             {
                 "ticker": ticker,
@@ -195,6 +238,8 @@ def score_bucket_3(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
                 "fundamentals": fund,
                 "dilution": dilution,
                 "metrics": market,
+                "options_flow": options_flow,
+                "options_playbook": playbook,
                 **levels,
             }
         )

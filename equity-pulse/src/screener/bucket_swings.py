@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from src.config import UniverseConfig
+from src.ingest.options_flow import build_options_playbook
 
 
 def _build_swing_levels(direction: str, close: float, atr14: float | None, min_rr: float = 2.0) -> dict[str, float]:
@@ -35,6 +36,7 @@ def score_bucket_2(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
     sec = record.get("sec", {})
     short_info = record.get("short_interest", {})
     earnings = record.get("earnings", {})
+    options_flow = record.get("options_flow") or {}
 
     ticker = str(record["ticker"]).upper()
     close = market.get("close")
@@ -72,22 +74,55 @@ def score_bucket_2(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
     reclaim_ema20 = bool(ema20 is not None and close > ema20 and market.get("prev_close_below_ema20"))
     squeeze_long = short_ratio > 0.50 and ftd_spike and reclaim_ema20 and eps_rev in {"UP", "UNKNOWN"}
 
+    # Unusual bullish options flow swing: liquid chain + unusual call flow + above 20d EMA + active volume
+    rvol = market.get("rvol_20d") or 0.0
+    options_flow_long = bool(
+        options_flow.get("unusual_call_flow")
+        and options_flow.get("options_liquid")
+        and ema20 is not None
+        and close > ema20
+        and rvol >= 1.2
+        and eps_rev in {"UP", "UNKNOWN"}
+    )
+
     candidates: list[dict[str, Any]] = []
     warnings: list[str] = []
     if days_to_earnings is not None:
         warnings.append(f"Days to earnings: {days_to_earnings}")
 
-    if insider_cluster_long or squeeze_long:
+    if insider_cluster_long or squeeze_long or options_flow_long:
         score = 65.0
         reasons: list[str] = []
+        long_warnings = list(warnings)
         if insider_cluster_long:
             score += min(20.0, 10.0 + len(unique_buyers) * 3.0)
             reasons.append(f"Insider cluster: {len(unique_buyers)} buyers totaling ${total_buy_usd:,.0f} (non-10b5-1)")
         if squeeze_long:
             score += 15.0
             reasons.append(f"Short/FTD squeeze setup: FINRA short-vol {short_ratio * 100:.1f}%, elevated FTDs, 20d EMA reclaim")
+        if options_flow_long or options_flow.get("unusual_call_flow"):
+            score += 10.0
+            pc = options_flow.get("put_call_volume_ratio")
+            voi = options_flow.get("call_vol_to_oi")
+            iv = options_flow.get("atm_iv")
+            reasons.append(
+                f"Unusual bullish options flow: P/C vol {pc:.2f}, Call Vol/OI {voi:.2f}x"
+                + (f", ATM IV {iv * 100:.1f}%" if iv is not None else "")
+            )
+        if options_flow.get("unusual_put_flow"):
+            long_warnings.append("BEARISH OPTIONS FLOW DIVERGENCE: Elevated put volume vs OI.")
 
         levels = _build_swing_levels("LONG", close, market.get("atr14"), cfg.min_reward_risk_ratio)
+        playbook = build_options_playbook(
+            "LONG",
+            "2-8w",
+            levels["ref_price"],
+            levels["entry_low"],
+            levels["entry_high"],
+            levels["stop_price"],
+            levels["target_price"],
+            options_flow,
+        )
         candidates.append(
             {
                 "ticker": ticker,
@@ -100,15 +135,17 @@ def score_bucket_2(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
                 "is_micro_cap": is_micro_cap,
                 "days_to_earnings": days_to_earnings,
                 "reasons": reasons,
-                "warnings": list(warnings),
+                "warnings": long_warnings,
                 "sec_urls": sec.get("sec_urls", []),
                 "metrics": market,
                 "short_interest": short_info,
+                "options_flow": options_flow,
+                "options_playbook": playbook,
                 **levels,
             }
         )
 
-    # --- SHORT: Insider Distribution + Trend Roll ---
+    # --- SHORT: Insider Distribution + Trend Roll OR Unusual Bearish Options Flow ---
     officer_sales = [
         tx for tx in form4_txs
         if tx.get("transaction_code") == "S" and tx.get("is_officer")
@@ -117,14 +154,52 @@ def score_bucket_2(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
     below_sma50_lh = bool(sma50 is not None and close < sma50 and market.get("has_lower_high_under_sma50"))
     rising_short = bool(short_info.get("rising_short_trend"))
 
-    if len(unique_sellers) >= 3 and below_sma50_lh and rising_short and eps_rev in {"DOWN", "UNKNOWN"}:
-        score = 68.0 + min(len(unique_sellers) * 3.0, 15.0)
-        reasons = [
-            f"Officer distribution: {len(unique_sellers)} officers selling",
-            "Lower high below 50d SMA",
-            f"Rising FINRA short-vol trend (5d {short_info.get('short_vol_ratio_5d')} > 20d {short_info.get('short_vol_ratio_20d')})",
-        ]
+    insider_dist_short = len(unique_sellers) >= 3 and below_sma50_lh and rising_short and eps_rev in {"DOWN", "UNKNOWN"}
+    options_flow_short = bool(
+        options_flow.get("unusual_put_flow")
+        and options_flow.get("options_liquid")
+        and below_sma50_lh
+        and eps_rev in {"DOWN", "UNKNOWN"}
+    )
+
+    if insider_dist_short or options_flow_short:
+        score = 68.0
+        reasons = []
+        short_warnings = list(warnings)
+        if insider_dist_short:
+            score += min(len(unique_sellers) * 3.0, 15.0)
+            reasons.extend(
+                [
+                    f"Officer distribution: {len(unique_sellers)} officers selling",
+                    "Lower high below 50d SMA",
+                    f"Rising FINRA short-vol trend (5d {short_info.get('short_vol_ratio_5d')} > 20d {short_info.get('short_vol_ratio_20d')})",
+                ]
+            )
+        if options_flow_short or options_flow.get("unusual_put_flow"):
+            score += 10.0
+            pc = options_flow.get("put_call_volume_ratio")
+            voi = options_flow.get("put_vol_to_oi")
+            iv = options_flow.get("atm_iv")
+            if not insider_dist_short:
+                reasons.append("Lower high below 50d SMA")
+            reasons.append(
+                f"Unusual bearish options flow: P/C vol {pc:.2f}, Put Vol/OI {voi:.2f}x"
+                + (f", ATM IV {iv * 100:.1f}%" if iv is not None else "")
+            )
+        if options_flow.get("unusual_call_flow"):
+            short_warnings.append("BULLISH CALL FLOW SQUEEZE RISK: Elevated call volume vs OI.")
+
         levels = _build_swing_levels("SHORT", close, market.get("atr14"), cfg.min_reward_risk_ratio)
+        playbook = build_options_playbook(
+            "SHORT",
+            "2-8w",
+            levels["ref_price"],
+            levels["entry_low"],
+            levels["entry_high"],
+            levels["stop_price"],
+            levels["target_price"],
+            options_flow,
+        )
         candidates.append(
             {
                 "ticker": ticker,
@@ -137,10 +212,12 @@ def score_bucket_2(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
                 "is_micro_cap": is_micro_cap,
                 "days_to_earnings": days_to_earnings,
                 "reasons": reasons,
-                "warnings": list(warnings),
+                "warnings": short_warnings,
                 "sec_urls": sec.get("sec_urls", []),
                 "metrics": market,
                 "short_interest": short_info,
+                "options_flow": options_flow,
+                "options_playbook": playbook,
                 **levels,
             }
         )

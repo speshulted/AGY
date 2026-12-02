@@ -16,11 +16,11 @@ Run all commands from the `equity-pulse/` directory using the project virtual en
    ```bash
    python -m src.cli grade-ledger --date YYYY-MM-DD
    ```
-2. **Ingest OHLCV, SEC EDGAR, FINRA Reg SHO & optional macro/earnings feeds**:
+2. **Ingest OHLCV, Options Chains/Flow, SEC EDGAR, FINRA Reg SHO & optional macro/earnings feeds**:
    ```bash
    python -m src.cli ingest --date YYYY-MM-DD --smoke
    ```
-   Pass `--tickers AAPL,NVDA,...` to override the ticker list.
+   Pass `--tickers AAPL,NVDA,...` to override the ticker list, or `--skip-options` to bypass yfinance options-chain ingestion.
 3. **Run deterministic 3-bucket Stage 1 screen**:
    ```bash
    python -m src.cli screen --date YYYY-MM-DD

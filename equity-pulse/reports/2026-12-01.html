@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Equity Pulse Daily Research Dashboard — 2026-12-01</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --card: #162033;
+      --border: #24324a;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --long: #10b981;
+      --short: #f43f5e;
+      --warn: #f59e0b;
+      --accent: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: radial-gradient(circle at top right, #172554 0%, var(--bg) 42%);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap { max-width: 1220px; margin: 0 auto; padding: 28px 20px 64px; }
+    header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start;
+      gap: 16px; margin-bottom: 22px; border-bottom: 1px solid var(--border); padding-bottom: 18px;
+    }
+    h1 { margin: 0; font-size: 1.75rem; letter-spacing: -0.02em; }
+    .subtitle { color: var(--muted); font-size: 0.92rem; margin-top: 4px; }
+    .mood-pill {
+      padding: 6px 12px; border-radius: 999px; font-size: 0.78rem; font-weight: 700; letter-spacing: 0.04em;
+    }
+    .mood-choppy { background: rgba(245, 158, 11, 0.16); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.45); }
+    .mood-steady { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.45); }
+    .date-nav { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    .date-chip {
+      text-decoration: none; color: var(--muted); background: var(--panel); border: 1px solid var(--border);
+      padding: 4px 10px; border-radius: 8px; font-size: 0.8rem;
+    }
+    .date-chip.active { color: #fff; border-color: var(--accent); background: rgba(56, 189, 248, 0.15); }
+
+    .kpi-row {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 14px; margin-bottom: 22px;
+    }
+    .kpi {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 16px;
+    }
+    .kpi-lbl { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.05em; }
+    .kpi-val { font-size: 1.65rem; font-weight: 800; margin-top: 4px; }
+    .kpi-long { color: var(--long); }
+    .kpi-short { color: var(--short); }
+    .kpi-accent { color: var(--accent); }
+
+    .panel {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 16px;
+      padding: 20px; margin-bottom: 22px;
+    }
+    .panel h2 { margin: 0 0 12px; font-size: 1.15rem; }
+    .split-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 18px; }
+
+    .gauge-track {
+      height: 10px; border-radius: 999px; background: #1e293b; overflow: hidden; margin: 10px 0 14px;
+    }
+    .gauge-fill { height: 100%; background: linear-gradient(90deg, #38bdf8, #10b981); }
+
+    .filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
+    .filter-btn {
+      background: var(--panel); color: var(--text); border: 1px solid var(--border);
+      padding: 7px 14px; border-radius: 10px; cursor: pointer; font-weight: 600; font-size: 0.85rem;
+    }
+    .filter-btn.active { background: var(--accent); color: #0b1120; border-color: var(--accent); }
+
+    .section-title {
+      font-size: 1.25rem; margin: 26px 0 14px; display: flex; align-items: center; gap: 10px;
+    }
+    .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+    .dot-long { background: var(--long); }
+    .dot-short { background: var(--short); }
+
+    .cards-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(350px, 1fr)); gap: 18px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 18px;
+      display: flex; flex-direction: column; gap: 12px;
+    }
+    .card-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+    .ticker { margin: 6px 0 0; font-size: 1.45rem; letter-spacing: 0.02em; }
+    .badge {
+      display: inline-block; padding: 3px 9px; border-radius: 6px; font-size: 0.72rem; font-weight: 800; letter-spacing: 0.04em;
+    }
+    .badge-long { background: rgba(16, 185, 129, 0.18); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.45); }
+    .badge-short { background: rgba(244, 63, 94, 0.18); color: #fda4af; border: 1px solid rgba(244, 63, 94, 0.45); }
+    .bucket-pill { color: var(--muted); font-size: 0.78rem; margin-left: 6px; }
+    .rr-box { text-align: right; background: rgba(15, 23, 42, 0.7); padding: 8px 12px; border-radius: 10px; border: 1px solid var(--border); }
+    .rr-val { font-size: 1.15rem; font-weight: 800; color: var(--accent); }
+    .rr-lbl { font-size: 0.7rem; color: var(--muted); }
+
+    .plain-box {
+      background: rgba(56, 189, 248, 0.08); border-left: 3px solid var(--accent);
+      padding: 10px 12px; border-radius: 8px;
+    }
+    .plain-title { font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--accent); font-weight: 700; margin-bottom: 4px; }
+    .plain-box p { margin: 0; font-size: 0.9rem; color: #e2e8f0; }
+
+    .ladder-svg, .chart-svg { width: 100%; height: auto; display: block; }
+    .metrics-grid {
+      display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px;
+      background: rgba(15, 23, 42, 0.55); border-radius: 10px; padding: 10px 12px;
+    }
+    .m-lbl { display: block; font-size: 0.72rem; color: var(--muted); }
+    .drivers, .counter, .risk-flag { font-size: 0.85rem; color: #cbd5e1; }
+    .risk-flag {
+      background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35);
+      color: #fde68a; padding: 8px 10px; border-radius: 8px;
+    }
+    .options-box {
+      background: rgba(15, 23, 42, 0.65); border: 1px solid var(--border);
+      border-radius: 10px; padding: 9px 12px; font-size: 0.82rem; color: #cbd5e1;
+    }
+    .opt-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 4px; }
+    .opt-title { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); font-weight: 700; }
+    .opt-pill { padding: 2px 8px; border-radius: 999px; font-size: 0.7rem; font-weight: 700; }
+    .opt-bull { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; }
+    .opt-bear { background: rgba(244, 63, 94, 0.16); color: #fda4af; }
+    .opt-neut { background: rgba(148, 163, 184, 0.16); color: #cbd5e1; }
+    .opt-top { margin-top: 4px; color: var(--accent); font-size: 0.78rem; }
+    .playbook-box {
+      background: rgba(16, 185, 129, 0.06); border: 1px solid rgba(56, 189, 248, 0.35);
+      border-radius: 10px; padding: 10px 12px; font-size: 0.82rem; color: #e2e8f0;
+    }
+    .pb-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 6px; }
+    .pb-title { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); font-weight: 700; }
+    .pb-veh { font-size: 0.74rem; color: #fcd34d; font-weight: 600; }
+    .pb-strikes {
+      display: inline-block; background: rgba(56, 189, 248, 0.14); color: #7dd3fc;
+      padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 0.78rem; margin-bottom: 6px;
+    }
+    .pb-steps { margin: 4px 0 0; padding-left: 16px; display: flex; flex-direction: column; gap: 4px; color: #cbd5e1; }
+    .sec-links { display: flex; flex-wrap: wrap; gap: 8px; }
+    .sec-link {
+      color: var(--accent); font-size: 0.8rem; text-decoration: none;
+      border: 1px solid rgba(56, 189, 248, 0.35); padding: 3px 9px; border-radius: 6px;
+    }
+    .empty-card {
+      background: var(--panel); border: 1px dashed var(--border); border-radius: 14px;
+      padding: 18px; color: var(--muted); font-size: 0.9rem;
+    }
+
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+    th, td { padding: 9px 10px; border-bottom: 1px solid var(--border); text-align: left; }
+    th { color: var(--muted); font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.04em; }
+    .verdict { padding: 2px 8px; border-radius: 6px; font-weight: 700; font-size: 0.75rem; }
+    .verdict-ok { background: rgba(16, 185, 129, 0.18); color: #6ee7b7; }
+    .verdict-bad { background: rgba(244, 63, 94, 0.18); color: #fda4af; }
+    .verdict-wait { background: rgba(148, 163, 184, 0.18); color: #cbd5e1; }
+    .muted { color: var(--muted); margin: 0; font-size: 0.9rem; }
+    .rej-list { margin: 0; padding-left: 18px; color: var(--muted); font-size: 0.86rem; columns: 2; }
+    footer { margin-top: 34px; color: var(--muted); font-size: 0.8rem; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>Equity Pulse — Daily Research Dashboard</h1>
+        <div class="subtitle">Run Date: <strong>2026-12-01</strong> · Strictly Research-Only · Deterministic Metrics Verified</div>
+        <div class="date-nav"><a class="date-chip active" href="2026-12-01.html">2026-12-01</a><a class="date-chip " href="2026-11-30.html">2026-11-30</a><a class="date-chip " href="2026-11-27.html">2026-11-27</a><a class="date-chip " href="2026-11-25.html">2026-11-25</a><a class="date-chip " href="2026-11-24.html">2026-11-24</a><a class="date-chip " href="2026-11-23.html">2026-11-23</a><a class="date-chip " href="2026-11-20.html">2026-11-20</a></div>
+      </div>
+      <span class="mood-pill mood-choppy">CHOPPY REGIME</span>
+    </header>
+
+    <section class="kpi-row">
+      <div class="kpi"><div class="kpi-lbl">Investing (Long)</div><div class="kpi-val kpi-long">2</div></div>
+      <div class="kpi"><div class="kpi-lbl">Short Setups</div><div class="kpi-val kpi-short">1</div></div>
+      <div class="kpi"><div class="kpi-lbl">Prior-Day Hit Rate</div><div class="kpi-val kpi-accent">25.0%</div></div>
+      <div class="kpi"><div class="kpi-lbl">Profit Factor</div><div class="kpi-val">2.76</div></div>
+      <div class="kpi"><div class="kpi-lbl">Universe Checked</div><div class="kpi-val">120</div></div>
+    </section>
+
+    <div class="split-2">
+      <section class="panel">
+        <h2>Plain-English Market Mood</h2>
+        <p style="margin:0; color:#e2e8f0;">Small-cap stocks (IWM) are trading below their 50-day trend—choppy regime, be selective.</p>
+        <div style="margin-top:14px;">
+          <div class="kpi-lbl">Prior-Day Accuracy Summary</div>
+          <div class="gauge-track"><div class="gauge-fill" style="width:25.0%"></div></div>
+          <p class="muted">From 2026-11-27&#x27;s 4 recommendations, 1/4 moved in the predicted direction (25.0% hit rate, avg signed return +0.94%, profit factor 2.76).</p>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Candidate Score Comparison</h2>
+        <svg class="chart-svg" viewBox="0 0 420 114" role="img" aria-label="Candidate Score Comparison"><text x="6" y="29" fill="#cbd5e1" font-size="11" font-weight="600">FCNCA (LONG)</text><rect x="118" y="17" width="260" height="16" rx="4" fill="#1e293b"/><rect x="118" y="17" width="188.2" height="16" rx="4" fill="#10b981"/><text x="386" y="29" fill="#f8fafc" font-size="11" font-weight="600">72</text><text x="6" y="59" fill="#cbd5e1" font-size="11" font-weight="600">AMRC (LONG)</text><rect x="118" y="47" width="260" height="16" rx="4" fill="#1e293b"/><rect x="118" y="47" width="210.6" height="16" rx="4" fill="#10b981"/><text x="386" y="59" fill="#f8fafc" font-size="11" font-weight="600">81</text><text x="6" y="89" fill="#cbd5e1" font-size="11" font-weight="600">HUBG (SHORT)</text><rect x="118" y="77" width="260" height="16" rx="4" fill="#1e293b"/><rect x="118" y="77" width="195.4" height="16" rx="4" fill="#f43f5e"/><text x="386" y="89" fill="#f8fafc" font-size="11" font-weight="600">75</text></svg>
+      </section>
+    </div>
+
+    <section class="panel">
+      <h2>Prior-Day Recommendation Accuracy Review</h2>
+      <div class="table-wrap"><table><thead><tr><th>Ticker</th><th>Side</th><th>Bucket</th><th>Ref Price</th><th>Next Close</th><th>Signed Return</th><th>Verdict</th><th>Status</th></tr></thead><tbody><tr><td><strong>HPQ</strong></td><td>LONG</td><td>B1</td><td>$31.15</td><td>$30.66</td><td>-1.57%</td><td><span class="verdict verdict-bad">INCORRECT</span></td><td>OPEN</td></tr><tr><td><strong>CTRI</strong></td><td>LONG</td><td>B2</td><td>$21.79</td><td>$21.76</td><td>-0.14%</td><td><span class="verdict verdict-bad">INCORRECT</span></td><td>OPEN</td></tr><tr><td><strong>GRDN</strong></td><td>LONG</td><td>B3</td><td>$52.11</td><td>$51.89</td><td>-0.42%</td><td><span class="verdict verdict-bad">INCORRECT</span></td><td>OPEN</td></tr><tr><td><strong>GDRX</strong></td><td>SHORT</td><td>B1</td><td>$2.38</td><td>$2.24</td><td>+5.88%</td><td><span class="verdict verdict-ok">CORRECT</span></td><td>OPEN</td></tr></tbody></table></div>
+    </section>
+
+    <div class="filters" role="group" aria-label="Filter recommendations">
+      <button class="filter-btn active" onclick="filterCards('ALL', this)">All (3)</button>
+      <button class="filter-btn" onclick="filterCards('LONG', this)">Investing Long (2)</button>
+      <button class="filter-btn" onclick="filterCards('SHORT', this)">Shorts (1)</button>
+    </div>
+
+    <h2 class="section-title"><span class="dot dot-long"></span> Investing Recommendations (Long)</h2>
+    <section class="cards-grid" id="long-grid">
+    <article class="card" data-side="LONG" data-bucket="1">
+      <div class="card-top">
+        <div>
+          <span class="badge badge-long">INVESTING LONG</span>
+          <span class="bucket-pill">Bucket 1 · 1-5d</span>
+          <h3 class="ticker">FCNCA</h3>
+        </div>
+        <div class="rr-box">
+          <div class="rr-val">2.20x</div>
+          <div class="rr-lbl">Reward / Risk</div>
+        </div>
+      </div>
+
+      <div class="plain-box">
+        <div class="plain-title">Plain-English Takeaway</div>
+        <p>First Citizens BancShares jumped `4.4%` on more than double its normal daily trading activity after buying failed United Fidelity Bank from the FDIC at a deep discount. The stock is in a steady uptrend and has not raced too far ahead of its recent average price. The trade aims to make `$2.20` for every `$1.00` risked (`$175.72` potential upside vs. `$79.87` downside to the stop). Because options on this high-priced stock trade thinly with wide buy/sell gaps (`31.3%`), regular stock shares offer cleaner execution than calls.</p>
+      </div>
+
+      <svg class="ladder-svg" viewBox="0 0 400 72" role="img" aria-label="Price Risk Reward Ladder"><line x1="24" y1="36" x2="376" y2="36" stroke="#334155" stroke-width="6" stroke-linecap="round"/><line x1="48.3" y1="36" x2="143.1" y2="36" stroke="#64748b" stroke-width="8" stroke-linecap="round"/><line x1="143.1" y1="36" x2="351.7" y2="36" stroke="#10b981" stroke-width="8" stroke-linecap="round"/><circle cx="48.3" cy="36" r="6" fill="#ef4444" stroke="#0f172a" stroke-width="2"/><circle cx="143.1" cy="36" r="6" fill="#f8fafc" stroke="#0f172a" stroke-width="2"/><circle cx="351.7" cy="36" r="6" fill="#10b981" stroke="#0f172a" stroke-width="2"/><text x="48.3" y="18" text-anchor="middle" fill="#fca5a5" font-size="10" font-weight="600">Stop $2157.27</text><text x="143.1" y="62" text-anchor="middle" fill="#e2e8f0" font-size="10" font-weight="700">Ref $2237.14</text><text x="351.7" y="18" text-anchor="middle" fill="#6ee7b7" font-size="10" font-weight="600">Target $2412.86</text></svg>
+
+      <div class="metrics-grid">
+        <div><span class="m-lbl">Ref Price</span><strong>$2237.14</strong></div>
+        <div><span class="m-lbl">Entry Zone</span><strong>$2214.77–$2259.51</strong></div>
+        <div><span class="m-lbl">Market Cap</span><strong>$24.75B</strong></div>
+        <div><span class="m-lbl">RVOL (20d)</span><strong>2.04x</strong></div>
+      </div>
+
+      <div class="options-box"><div class="opt-head"><span class="opt-title">Options Flow &amp; Chain</span><span class="opt-pill opt-neut">NEUTRAL · Thin/Wide</span></div><div class="opt-meta">P/C Vol <strong>0.23</strong> · Calls <strong>86</strong> / Puts <strong>20</strong> · ATM IV <strong>33.4%</strong> · Spread <strong>31.3%</strong></div></div>
+      <div class="playbook-box"><div class="pb-head"><span class="pb-title">How to Lay This Call Trade (Educational Blueprint)</span><span class="pb-veh">Prefer stock shares; if using options, use a strict Limit Bull Call Spread</span></div><div class="pb-strikes">Buy $2240 Call / Sell $2420 Call · Exp 2026-12-18</div><ul class="pb-steps"><li>1. Choose Shares vs. Options: Caution: options on this stock are thinly traded (31.3% buy/sell gap). Buying or shorting stock shares gives cleaner pricing. If you still place an option trade, never use a Market Order.</li><li>2. Pick Side &amp; Expiration: Because this setup profits when the stock rises, use a Call (Bull Call Spread or Long Call). Pick expiration 2026-12-18 (gives at least 2–6 weeks so a slow move does not expire worthless).</li><li>3. Select Strikes: Single Call: Buy to Open the $2240 Call (recent midpoint ~$44.35/share, or ~$4,435 per 1-contract lot). Or for lower cost and less time decay (Bull Call Spread): Buy to Open the $2240 Call and Sell to Open the $2420 Call in one combined spread order (estimated net cost ~$3,432 per spread to make up to ~$14,568).</li><li>4. Place a Limit Order: Enter only while the stock trades inside $2214.77–$2259.51. Set a Limit Order near the middle of the current bid and ask price (never a Market Order).</li><li>5. Exit Rules &amp; Sizing: Sell to Close to take profits near $2412.86 (or at 50%–75% of max spread profit). Sell to Close to cut losses if the stock closes below $2157.27. Size your trade so losing 100% of the option cost stays within your dollar risk limit.</li></ul></div>
+
+      <div class="drivers"><strong>Drivers:</strong> `RVOL20=2.04x` (`2.0369`; `avg_dollar_vol_20d: $163,543,968.83`); `Close &gt; EMA20 &gt; SMA50 &gt; SMA200` (`$2,237.14 &gt; $2,216.4196 &gt; $2,185.7958 &gt; $2,078.3563`; `SMA20 $2,250.7895`); `Gap 4.4%` (`gap_pct: 0.0438` from `prev_close $2,173.50`) on positive 8-K; `ATR14 $63.8979`, `atr_extension: -0.2136`; `float_shares: 7,914,121`; `days_to_earnings: 52`; `score: 72.37`.</div>
+      <div class="risk-flag"><strong>Risk Flag:</strong> `THIN OPTIONS CHAIN: ATM bid-ask spread 31.3% (&gt;10%); prefer shares over options.`</div>
+      <div class="counter"><strong>How This Fails (Invalidation):</strong> A drop back below `$2,157.27` erases the FDIC deal jump and breaks the uptrend. Because First Citizens took on the acquired loans without FDIC loss-sharing protection, surprise loan losses or broader bank selling in a choppy market would invalidate this trade.</div>
+      <div class="sec-links"><a class="sec-link" href="https://www.sec.gov/Archives/edgar/data/798941/000119312526480961/d170984d8k.htm" target="_blank" rel="noopener">SEC Filing 1</a> <a class="sec-link" href="https://www.sec.gov/Archives/edgar/data/798941/000119312526471975/xslF345X06/ownership.xml" target="_blank" rel="noopener">SEC Filing 2</a> <a class="sec-link" href="https://www.sec.gov/Archives/edgar/data/798941/000119312526468714/d16322d8k.htm" target="_blank" rel="noopener">SEC Filing 3</a></div>
+    </article>
+    
+    <article class="card" data-side="LONG" data-bucket="3">
+      <div class="card-top">
+        <div>
+          <span class="badge badge-long">INVESTING LONG</span>
+          <span class="bucket-pill">Bucket 3 · 1-6m+</span>
+          <h3 class="ticker">AMRC</h3>
+        </div>
+        <div class="rr-box">
+          <div class="rr-val">2.50x</div>
+          <div class="rr-lbl">Reward / Risk</div>
+        </div>
+      </div>
+
+      <div class="plain-box">
+        <div class="plain-title">Plain-English Takeaway</div>
+        <p>Ameresco builds energy-efficiency and clean-power projects, growing yearly revenue `28.8%` (`$1.77B`) while bringing in more than twice as much real operating cash (`$117.60M`) as its reported profit (`$56.76M`). Its balance sheet looks solid with `90` days before the next earnings report, and the plan aims for `$2.50` of profit for every `$1.00` risked. Keep position size modest because the stock (`$21.99`) is still below its 1-year average price (`$25.60`), trading volume is quiet, and project-level energy debt adds to total company value (`$4.06B`).</p>
+      </div>
+
+      <svg class="ladder-svg" viewBox="0 0 400 72" role="img" aria-label="Price Risk Reward Ladder"><line x1="24" y1="36" x2="376" y2="36" stroke="#334155" stroke-width="6" stroke-linecap="round"/><line x1="48.3" y1="36" x2="135.0" y2="36" stroke="#64748b" stroke-width="8" stroke-linecap="round"/><line x1="135.0" y1="36" x2="351.7" y2="36" stroke="#10b981" stroke-width="8" stroke-linecap="round"/><circle cx="48.3" cy="36" r="6" fill="#ef4444" stroke="#0f172a" stroke-width="2"/><circle cx="135.0" cy="36" r="6" fill="#f8fafc" stroke="#0f172a" stroke-width="2"/><circle cx="351.7" cy="36" r="6" fill="#10b981" stroke="#0f172a" stroke-width="2"/><text x="48.3" y="18" text-anchor="middle" fill="#fca5a5" font-size="10" font-weight="600">Stop $19.35</text><text x="135.0" y="62" text-anchor="middle" fill="#e2e8f0" font-size="10" font-weight="700">Ref $21.99</text><text x="351.7" y="18" text-anchor="middle" fill="#6ee7b7" font-size="10" font-weight="600">Target $28.59</text></svg>
+
+      <div class="metrics-grid">
+        <div><span class="m-lbl">Ref Price</span><strong>$21.99</strong></div>
+        <div><span class="m-lbl">Entry Zone</span><strong>$21.33–$22.65</strong></div>
+        <div><span class="m-lbl">Market Cap</span><strong>$1.17B</strong></div>
+        <div><span class="m-lbl">RVOL (20d)</span><strong>0.64x</strong></div>
+      </div>
+
+      <div class="options-box"><div class="opt-head"><span class="opt-title">Options Flow &amp; Chain</span><span class="opt-pill opt-bull">BULLISH · Thin/Wide</span></div><div class="opt-meta">P/C Vol <strong>0.45</strong> · Calls <strong>193</strong> / Puts <strong>87</strong> · ATM IV <strong>74.5%</strong> · Spread <strong>49.5%</strong></div></div>
+      <div class="playbook-box"><div class="pb-head"><span class="pb-title">How to Lay This Call Trade (Educational Blueprint)</span><span class="pb-veh">Prefer stock shares; if using options, use a strict Limit Bull Call Spread</span></div><div class="pb-strikes">Buy $22.5 Call / Sell $25 Call · Exp 2027-01-15</div><ul class="pb-steps"><li>1. Choose Shares vs. Options: Caution: options on this stock are thinly traded (49.5% buy/sell gap). Buying or shorting stock shares gives cleaner pricing. If you still place an option trade, never use a Market Order.</li><li>2. Pick Side &amp; Expiration: Because this setup profits when the stock rises, use a Call (Bull Call Spread or Long Call). Pick expiration 2027-01-15 (or 3–6+ months out for a multi-month hold so time decay does not hurt you).</li><li>3. Select Strikes: Single Call: Buy to Open the $22.5 Call (recent midpoint ~$2.45/share, or ~$245 per 1-contract lot). Or for lower cost and less time decay (Bull Call Spread): Buy to Open the $22.5 Call and Sell to Open the $25 Call in one combined spread order (estimated net cost ~$93 per spread to make up to ~$157).</li><li>4. Place a Limit Order: Enter only while the stock trades inside $21.33–$22.65. Set a Limit Order near the middle of the current bid and ask price (never a Market Order).</li><li>5. Exit Rules &amp; Sizing: Sell to Close to take profits near $28.59 (or at 50%–75% of max spread profit). Sell to Close to cut losses if the stock closes below $19.35. Size your trade so losing 100% of the option cost stays within your dollar risk limit.</li></ul></div>
+
+      <div class="drivers"><strong>Drivers:</strong> `Quality Growth Investing: TTM rev growth=28.8% (&gt;=15%)` (`$1,769,928,000` vs. `$1,374,633,000`); `Positive FCF=$113,307,000 (FCF/EV=2.8%)` (`OCF $117,598,000`, `capex $4,291,000`, consolidated `EV $4,060,874,240`, corporate `derived_enterprise_value $1,482,484,104`); `OCF &gt; Net Income` (`$117,598,000 &gt; $56,757,000`, `accrual_ratio: -1.16%`); `Net Debt/EBITDA=1.59x (&lt;2.5x)` (`net_debt $314,565,000`, `EBITDA $197,956,000`, `Altman Z: 3.50`); `Close &gt; SMA50` (`$21.99 &gt; $21.5676`, below `SMA200 $25.6019`); `days_to_earnings: 90`; `score: 81.01`.</div>
+      
+      <div class="counter"><strong>How This Fails (Invalidation):</strong> A daily close below `$19.35` breaks the base above the `$18.09` 1-year low and cancels the setup. Fundamentally, federal energy-contract delays, rising borrowing rates, or shrinking cash flow would break the growth story.</div>
+      
+    </article>
+    </section>
+
+    <h2 class="section-title"><span class="dot dot-short"></span> Short Recommendations</h2>
+    <section class="cards-grid" id="short-grid">
+    <article class="card" data-side="SHORT" data-bucket="1">
+      <div class="card-top">
+        <div>
+          <span class="badge badge-short">SHORT</span>
+          <span class="bucket-pill">Bucket 1 · 1-5d</span>
+          <h3 class="ticker">HUBG</h3>
+        </div>
+        <div class="rr-box">
+          <div class="rr-val">2.19x</div>
+          <div class="rr-lbl">Reward / Risk</div>
+        </div>
+      </div>
+
+      <div class="plain-box">
+        <div class="plain-title">Plain-English Takeaway</div>
+        <p>Hub Group fell below its `$22.34` price floor on more than double normal daily selling activity while trading below every major trend line. Official company filings explain why big investors are selling: Nasdaq sent a delisting warning over late financial reports, the company is fixing errors in two years of past results, and its banks just pushed the reporting deadline to January 31, 2027—a full month past Nasdaq&#x27;s December 31 cutoff. Option traders also bought more than twice as many downside bets (puts) as upside bets (calls). Because the stock has already dropped hard near its `$21.29` 1-year low, never chase below `$21.52` and honor the `$22.99` stop (`$2.19` potential reward for every `$1.00` risked).</p>
+      </div>
+
+      <svg class="ladder-svg" viewBox="0 0 400 72" role="img" aria-label="Price Risk Reward Ladder"><line x1="24" y1="36" x2="376" y2="36" stroke="#334155" stroke-width="6" stroke-linecap="round"/><line x1="256.7" y1="36" x2="351.7" y2="36" stroke="#64748b" stroke-width="8" stroke-linecap="round"/><line x1="48.3" y1="36" x2="256.7" y2="36" stroke="#f43f5e" stroke-width="8" stroke-linecap="round"/><circle cx="351.7" cy="36" r="6" fill="#ef4444" stroke="#0f172a" stroke-width="2"/><circle cx="256.7" cy="36" r="6" fill="#f8fafc" stroke="#0f172a" stroke-width="2"/><circle cx="48.3" cy="36" r="6" fill="#10b981" stroke="#0f172a" stroke-width="2"/><text x="351.7" y="18" text-anchor="middle" fill="#fca5a5" font-size="10" font-weight="600">Stop $22.99</text><text x="256.7" y="62" text-anchor="middle" fill="#e2e8f0" font-size="10" font-weight="700">Ref $21.74</text><text x="48.3" y="18" text-anchor="middle" fill="#6ee7b7" font-size="10" font-weight="600">Target $19.00</text></svg>
+
+      <div class="metrics-grid">
+        <div><span class="m-lbl">Ref Price</span><strong>$21.74</strong></div>
+        <div><span class="m-lbl">Entry Zone</span><strong>$21.52–$21.96</strong></div>
+        <div><span class="m-lbl">Market Cap</span><strong>$1.33B</strong></div>
+        <div><span class="m-lbl">RVOL (20d)</span><strong>2.32x</strong></div>
+      </div>
+
+      <div class="options-box"><div class="opt-head"><span class="opt-title">Options Flow &amp; Chain</span><span class="opt-pill opt-bear">BEARISH · Thin/Wide</span></div><div class="opt-meta">P/C Vol <strong>2.58</strong> · Calls <strong>298</strong> / Puts <strong>770</strong> · ATM IV <strong>72.4%</strong> · Spread <strong>115.8%</strong></div></div>
+      <div class="playbook-box"><div class="pb-head"><span class="pb-title">How to Lay This Put Trade (Educational Blueprint)</span><span class="pb-veh">Prefer stock shares; if using options, use a strict Limit Bear Put Spread</span></div><div class="pb-strikes">Buy $20 Put / Sell $17.5 Put · Exp 2026-12-18</div><ul class="pb-steps"><li>1. Choose Shares vs. Options: Caution: options on this stock are thinly traded (115.8% buy/sell gap). Buying or shorting stock shares gives cleaner pricing. If you still place an option trade, never use a Market Order.</li><li>2. Pick Side &amp; Expiration: Because this setup profits when the stock falls, use a Put (Bear Put Spread or Long Put). Pick expiration 2026-12-18 (gives at least 2–6 weeks so a slow move does not expire worthless).</li><li>3. Select Strikes: Single Put: Buy to Open the $20 Put (recent midpoint ~$0.93/share, or ~$93 per 1-contract lot). Or for lower cost and less time decay (Bear Put Spread): Buy to Open the $20 Put and Sell to Open the $17.5 Put in one combined spread order (estimated net cost ~$48 per spread to make up to ~$202).</li><li>4. Place a Limit Order: Enter only while the stock trades inside $21.52–$21.96. Set a Limit Order near the middle of the current bid and ask price (never a Market Order).</li><li>5. Exit Rules &amp; Sizing: Sell to Close to take profits near $19.00 (or at 50%–75% of max spread profit). Sell to Close to cut losses if the stock closes above $22.99. Size your trade so losing 100% of the option cost stays within your dollar risk limit.</li></ul></div>
+
+      <div class="drivers"><strong>Drivers:</strong> `RVOL20=2.32x` (`2.3168`; `avg_dollar_vol_20d: $23,277,057.78`); `Breakdown below 20d/50d support` (`$21.74 &lt; low_20d $22.34` and `low_50d $22.34`); `Close &lt; EMA20 &lt; SMA20 &lt; SMA50 &lt; SMA200` (`$21.74 &lt; $24.148 &lt; $24.323 &lt; $26.4724 &lt; $37.7336`); `Negative 8-K filing`; `ATR14 $0.9979`, `atr_extension: -2.5885`; `low_52w: $21.29`; `float_shares: 58,754,458`; `score: 75.17`.</div>
+      
+      <div class="counter"><strong>Squeeze / Upside Hazard:</strong> Mid-cap stock (`$1.33B` market cap, `58.75M` float shares; FINRA short-volume fields unavailable `null`, `0` fails-to-deliver). Existing call open interest (`18,220`) exceeds put open interest (`7,305`), though there is no unusual call-buying spike (`unusual_call_flow: false`). Because the stock is stretched `-2.59` volatility units down near its `$21.29` 1-year low, a surprise filing of the overdue reports or a Nasdaq deadline extension could trigger a sharp bounce back above the `$22.99` Stop Price. Using a defined-risk Bear Put Spread (with a strict limit order) caps maximum loss if an overnight gap occurs.</div>
+      <div class="sec-links"><a class="sec-link" href="https://www.sec.gov/Archives/edgar/data/940942/000119312526478483/d168949d8k.htm" target="_blank" rel="noopener">SEC Filing 1</a> <a class="sec-link" href="https://www.sec.gov/Archives/edgar/data/940942/000119312526465632/d191442d8k.htm" target="_blank" rel="noopener">SEC Filing 2</a></div>
+    </article>
+    </section>
+
+    <section class="panel" style="margin-top:26px;">
+      <h2>Filtered &amp; Blocklisted Tickers</h2>
+      <ul class="rej-list"><li><strong>ASR</strong> — below min market cap</li></ul>
+    </section>
+
+    <footer>
+      Equity Pulse Research Agent · Research-only dashboard generated from <code>reports/2026-12-01.md</code> and <code>data/candidates_2026-12-01.json</code>.
+    </footer>
+  </div>
+
+  <script>
+    function filterCards(side, btn) {
+      document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      document.querySelectorAll('.card').forEach(el => {
+        el.style.display = (side === 'ALL' || el.dataset.side === side) ? 'flex' : 'none';
+      });
+    }
+  </script>
+</body>
+</html>

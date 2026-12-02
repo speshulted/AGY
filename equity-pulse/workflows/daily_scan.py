@@ -70,8 +70,9 @@ specialists = [
             f"Read `{candidates_path}` and analyze ONLY `buckets.bucket_1` and `buckets.bucket_2`. "
             "Verify qualitative catalyst context without inventing or altering any numeric metric. "
             "Return Markdown setup cards formatted as `### [LONG|SHORT] TICKER — Bucket N (horizon)` with "
-            "a `Plain-English Takeaway` bullet (explaining every technical/filing signal in everyday language), "
-            "Ref Price, Entry Zone, Stop Price, Target Price (R:R >= 2.0), and mandatory counter-thesis."
+            "a jargon-free `Plain-English Takeaway` bullet (everyday English, no unexplained acronyms), "
+            "Ref Price, Entry Zone, Stop Price, Target Price (R:R >= 2.0), verified `Options Flow & Chain`, "
+            "explicit numbered `How to Lay This Trade (Call/Put Options — Research Blueprint)` steps copied from `options_playbook`, and mandatory counter-thesis."
         ),
     },
     {
@@ -83,8 +84,9 @@ specialists = [
             "Verify fundamental/forensic drivers (FCF/EV, accruals, cash runway, S-3 baby-shelf cap, sector applicability) "
             "without inventing or altering any numeric metric. "
             "Return Markdown setup cards formatted as `### [LONG|SHORT] TICKER — Bucket 3 (1-6m+)` with "
-            "a `Plain-English Takeaway` bullet (explaining every accounting/balance-sheet signal in everyday language), "
-            "Ref Price, Entry Zone, Stop Price, Target Price (R:R >= 2.0), and mandatory counter-thesis."
+            "a jargon-free `Plain-English Takeaway` bullet (everyday English, no unexplained acronyms), "
+            "Ref Price, Entry Zone, Stop Price, Target Price (R:R >= 2.0), verified `Options Flow & Chain`, "
+            "explicit numbered `How to Lay This Trade (Call/Put Options — Research Blueprint)` steps copied from `options_playbook`, and mandatory counter-thesis."
         ),
     },
 ]
@@ -105,7 +107,7 @@ critic_prompt = (
     f"Audit the Stage 2 drafts below against `{candidates_path}` and `{repo_root / 'config/universe.yaml'}`.\n"
     f"Drop weak, sector-inappropriate (e.g., bank Altman Z or biotech XBRL false positives), or non-compliant setups, write the final verified report to `{report_path}` "
     "opening with `## Plain-English Summary`, `## Prior-Day Recommendation Accuracy Review` (using `previous_day_accuracy` verbatim from the candidates JSON), and `## Regime & 30-Day Scorecard`, "
-    "followed by separate `## Investing Recommendations (Long)`, `## Short Recommendations`, and `## Rejected / Filtered Candidates` sections where EVERY surviving finding and EVERY rejection includes clear, jargon-free plain-English interpretation alongside exact verified numbers, "
+    "followed by separate `## Investing Recommendations (Long)`, `## Short Recommendations`, and `## Rejected / Filtered Candidates` sections where EVERY surviving finding uses truly jargon-free plain English in its summary/takeaway (zero unexplained acronyms), includes explicit numbered `How to Lay This Trade (Call/Put Options — Research Blueprint)` steps copied verbatim from `options_playbook` in the candidates JSON alongside exact verified technical/options numbers, and every rejection uses plain English, "
     "and return a brief summary of prior-day accuracy, surviving setups, and rejections.\n\n"
     f"## Stage 2 Draft — Buckets 1 & 2\n{drafts[0]}\n\n"
     f"## Stage 2 Draft — Bucket 3\n{drafts[1]}\n"

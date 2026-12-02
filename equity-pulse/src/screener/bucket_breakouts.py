@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from src.config import UniverseConfig
+from src.ingest.options_flow import build_options_playbook
 
 
 def _build_levels(direction: str, close: float, atr14: float | None, min_rr: float = 2.0) -> dict[str, float]:
@@ -35,11 +36,26 @@ def _build_levels(direction: str, close: float, atr14: float | None, min_rr: flo
     }
 
 
+def _format_options_driver(opt: dict[str, Any], side: str) -> str:
+    pc = opt.get("put_call_volume_ratio")
+    iv = opt.get("atm_iv")
+    pc_s = f"P/C vol {pc:.2f}" if pc is not None else "P/C vol N/A"
+    iv_s = f", ATM IV {iv * 100:.1f}%" if iv is not None else ""
+    if side == "LONG":
+        voi = opt.get("call_vol_to_oi")
+        voi_s = f", Call Vol/OI {voi:.2f}x" if voi is not None else ""
+        return f"Unusual bullish call flow ({pc_s}{voi_s}{iv_s})"
+    voi = opt.get("put_vol_to_oi")
+    voi_s = f", Put Vol/OI {voi:.2f}x" if voi is not None else ""
+    return f"Unusual bearish put flow ({pc_s}{voi_s}{iv_s})"
+
+
 def score_bucket_1(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str, Any]]:
     """Score a ticker for Bucket 1 (1-5d) Long Breakout or Short Breakdown."""
     market = record.get("market", {})
     sec = record.get("sec", {})
     short_info = record.get("short_interest", {})
+    options_flow = record.get("options_flow") or {}
 
     ticker = str(record["ticker"]).upper()
     close = market.get("close")
@@ -92,8 +108,29 @@ def score_bucket_1(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
             warnings.append(
                 f"MICRO-CAP DILUTION OVERHANG: Active {', '.join(dilution.get('recent_forms', []))} shelf within 90d."
             )
+        if options_flow.get("unusual_call_flow"):
+            score += 8.0
+            reasons.append(_format_options_driver(options_flow, "LONG"))
+        if options_flow.get("unusual_put_flow"):
+            warnings.append(
+                f"BEARISH OPTIONS FLOW DIVERGENCE: {_format_options_driver(options_flow, 'SHORT')}."
+            )
+        if options_flow.get("has_options"):
+            spr = options_flow.get("avg_atm_spread_pct")
+            if not options_flow.get("options_liquid") and spr is not None and spr > 0.10:
+                warnings.append(f"THIN OPTIONS CHAIN: ATM bid-ask spread {spr * 100:.1f}% (>10%); prefer shares over options.")
 
         levels = _build_levels("LONG", close, market.get("atr14"), cfg.min_reward_risk_ratio)
+        playbook = build_options_playbook(
+            "LONG",
+            "1-5d",
+            levels["ref_price"],
+            levels["entry_low"],
+            levels["entry_high"],
+            levels["stop_price"],
+            levels["target_price"],
+            options_flow,
+        )
         candidates.append(
             {
                 "ticker": ticker,
@@ -108,6 +145,8 @@ def score_bucket_1(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
                 "warnings": warnings,
                 "sec_urls": sec.get("sec_urls", []),
                 "metrics": market,
+                "options_flow": options_flow,
+                "options_playbook": playbook,
                 **levels,
             }
         )
@@ -137,8 +176,29 @@ def score_bucket_1(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
             reasons.append("Failed earnings reaction")
         if float_shares is not None and float_shares < cfg.min_short_float_shares:
             warnings.append(f"Low float ({float_shares:,.0f} shares): monitor borrow & squeeze risk.")
+        if options_flow.get("unusual_put_flow"):
+            score += 8.0
+            reasons.append(_format_options_driver(options_flow, "SHORT"))
+        if options_flow.get("unusual_call_flow"):
+            warnings.append(
+                f"BULLISH CALL FLOW SQUEEZE RISK: {_format_options_driver(options_flow, 'LONG')}."
+            )
+        if options_flow.get("has_options"):
+            spr = options_flow.get("avg_atm_spread_pct")
+            if not options_flow.get("options_liquid") and spr is not None and spr > 0.10:
+                warnings.append(f"THIN OPTIONS CHAIN: ATM bid-ask spread {spr * 100:.1f}% (>10%); put/spread slippage high.")
 
         levels = _build_levels("SHORT", close, market.get("atr14"), cfg.min_reward_risk_ratio)
+        playbook = build_options_playbook(
+            "SHORT",
+            "1-5d",
+            levels["ref_price"],
+            levels["entry_low"],
+            levels["entry_high"],
+            levels["stop_price"],
+            levels["target_price"],
+            options_flow,
+        )
         candidates.append(
             {
                 "ticker": ticker,
@@ -154,6 +214,8 @@ def score_bucket_1(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
                 "sec_urls": sec.get("sec_urls", []),
                 "metrics": market,
                 "short_interest": short_info,
+                "options_flow": options_flow,
+                "options_playbook": playbook,
                 **levels,
             }
         )

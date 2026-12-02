@@ -112,6 +112,9 @@ def _parse_cards_from_report(
                 "thesis": thesis,
                 "risk_flags": risk_flags,
                 "counter_thesis": counter,
+                "options_flow": truth.get("options_flow") or {},
+                "options_playbook": truth.get("options_playbook") or {},
+                "options_text": _extract_bullet(block, "Options Flow & Chain"),
                 "sec_urls": truth.get("sec_urls", []),
             }
         )
@@ -206,6 +209,59 @@ def _render_card_html(c: dict[str, Any]) -> str:
     )
     rvol_str = f"{c['rvol_20d']:.2f}x" if c.get("rvol_20d") is not None else "N/A"
 
+    opt = c.get("options_flow") or {}
+    options_html = ""
+    if opt.get("has_options"):
+        bias = str(opt.get("flow_bias", "NEUTRAL")).upper()
+        bias_cls = "opt-bull" if bias == "BULLISH" else ("opt-bear" if bias == "BEARISH" else "opt-neut")
+        pc_str = f"{opt['put_call_volume_ratio']:.2f}" if opt.get("put_call_volume_ratio") is not None else "N/A"
+        iv_str = f"{opt['atm_iv'] * 100:.1f}%" if opt.get("atm_iv") is not None else "N/A"
+        spr_str = f"{opt['avg_atm_spread_pct'] * 100:.1f}%" if opt.get("avg_atm_spread_pct") is not None else "N/A"
+        liq_str = "Liquid" if opt.get("options_liquid") else "Thin/Wide"
+        unusual_note = ""
+        top_u = opt.get("top_unusual_contracts") or []
+        if top_u:
+            u0 = top_u[0]
+            unusual_note = (
+                f'<div class="opt-top">Top unusual: {_esc(u0.get("type"))} ${_esc(u0.get("strike"))} '
+                f'({_esc(u0.get("expiry"))}) · Vol {int(u0.get("volume", 0)):,} / OI {int(u0.get("open_interest", 0)):,} '
+                f'({u0.get("vol_oi_ratio")}x)</div>'
+            )
+        options_html = (
+            f'<div class="options-box">'
+            f'<div class="opt-head"><span class="opt-title">Options Flow &amp; Chain</span>'
+            f'<span class="opt-pill {bias_cls}">{_esc(bias)} · {_esc(liq_str)}</span></div>'
+            f'<div class="opt-meta">P/C Vol <strong>{pc_str}</strong> · '
+            f'Calls <strong>{int(opt.get("total_call_volume", 0)):,}</strong> / '
+            f'Puts <strong>{int(opt.get("total_put_volume", 0)):,}</strong> · '
+            f'ATM IV <strong>{iv_str}</strong> · Spread <strong>{spr_str}</strong></div>'
+            f'{unusual_note}</div>'
+        )
+    elif c.get("options_text"):
+        options_html = f'<div class="options-box"><div class="opt-title">Options Flow &amp; Chain</div><div class="opt-meta">{_esc(c["options_text"])}</div></div>'
+
+    pb = c.get("options_playbook") or {}
+    playbook_html = ""
+    if pb.get("steps"):
+        opt_word = "Call" if is_long else "Put"
+        steps_li = "".join(f"<li>{_esc(s)}</li>" for s in pb["steps"])
+        strikes_badge = ""
+        if pb.get("long_strike") is not None:
+            k_str = f"Buy ${pb['long_strike']:g} {opt_word}"
+            if pb.get("short_strike") is not None:
+                k_str += f" / Sell ${pb['short_strike']:g} {opt_word}"
+            if pb.get("expiry"):
+                k_str += f" · Exp {pb['expiry']}"
+            strikes_badge = f'<div class="pb-strikes">{_esc(k_str)}</div>'
+        playbook_html = (
+            f'<div class="playbook-box">'
+            f'<div class="pb-head"><span class="pb-title">How to Lay This {opt_word} Trade (Educational Blueprint)</span>'
+            f'<span class="pb-veh">{_esc(pb.get("recommended_vehicle", ""))}</span></div>'
+            f'{strikes_badge}'
+            f'<ul class="pb-steps">{steps_li}</ul>'
+            f'</div>'
+        )
+
     return f"""
     <article class="card" data-side="{_esc(c['direction'])}" data-bucket="{c['bucket']}">
       <div class="card-top">
@@ -233,6 +289,9 @@ def _render_card_html(c: dict[str, Any]) -> str:
         <div><span class="m-lbl">Market Cap</span><strong>{_fmt_mcap(c.get('market_cap'))}</strong></div>
         <div><span class="m-lbl">RVOL (20d)</span><strong>{rvol_str}</strong></div>
       </div>
+
+      {options_html}
+      {playbook_html}
 
       <div class="drivers"><strong>Drivers:</strong> {_esc(c['drivers'])}</div>
       {flag_html}
@@ -459,6 +518,29 @@ def render_report_html(
       background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35);
       color: #fde68a; padding: 8px 10px; border-radius: 8px;
     }}
+    .options-box {{
+      background: rgba(15, 23, 42, 0.65); border: 1px solid var(--border);
+      border-radius: 10px; padding: 9px 12px; font-size: 0.82rem; color: #cbd5e1;
+    }}
+    .opt-head {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 4px; }}
+    .opt-title {{ font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); font-weight: 700; }}
+    .opt-pill {{ padding: 2px 8px; border-radius: 999px; font-size: 0.7rem; font-weight: 700; }}
+    .opt-bull {{ background: rgba(16, 185, 129, 0.16); color: #6ee7b7; }}
+    .opt-bear {{ background: rgba(244, 63, 94, 0.16); color: #fda4af; }}
+    .opt-neut {{ background: rgba(148, 163, 184, 0.16); color: #cbd5e1; }}
+    .opt-top {{ margin-top: 4px; color: var(--accent); font-size: 0.78rem; }}
+    .playbook-box {{
+      background: rgba(16, 185, 129, 0.06); border: 1px solid rgba(56, 189, 248, 0.35);
+      border-radius: 10px; padding: 10px 12px; font-size: 0.82rem; color: #e2e8f0;
+    }}
+    .pb-head {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 6px; }}
+    .pb-title {{ font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); font-weight: 700; }}
+    .pb-veh {{ font-size: 0.74rem; color: #fcd34d; font-weight: 600; }}
+    .pb-strikes {{
+      display: inline-block; background: rgba(56, 189, 248, 0.14); color: #7dd3fc;
+      padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 0.78rem; margin-bottom: 6px;
+    }}
+    .pb-steps {{ margin: 4px 0 0; padding-left: 16px; display: flex; flex-direction: column; gap: 4px; color: #cbd5e1; }}
     .sec-links {{ display: flex; flex-wrap: wrap; gap: 8px; }}
     .sec-link {{
       color: var(--accent); font-size: 0.8rem; text-decoration: none;

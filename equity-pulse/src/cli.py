@@ -19,6 +19,7 @@ from src.ingest.market_data import (
     fetch_batch_market_snapshots,
     fetch_bulk_ohlcv_snapshots,
 )
+from src.ingest.options_flow import OptionsFlowSummary, fetch_options_flow
 from src.ingest.sec_edgar import SecEdgarClient
 from src.ingest.universe import fetch_us_equity_universe, select_pass2_candidates
 from src.ledger.store import SignalLedger
@@ -91,6 +92,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     pass1_downloaded = 0
     pass2_selected: list[dict[str, Any]] = []
 
+    yf_session = _build_yf_session()
     if args.tickers or args.smoke:
         tickers = (
             [t.strip().upper() for t in args.tickers.split(",") if t.strip()]
@@ -136,10 +138,9 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         target_tickers = [item["ticker"] for item in pass2_selected]
         print(
             f"[Pass 2] Enriching {len(target_tickers)} balanced Long/Short qualifiers "
-            f"(from {pass1_downloaded} OHLCV snapshots) via yfinance metadata & SEC EDGAR...",
+            f"(from {pass1_downloaded} OHLCV snapshots) via yfinance metadata, options chains & SEC EDGAR...",
             file=sys.stderr,
         )
-        yf_session = _build_yf_session()
         consecutive_info_misses = 0
         for sym in target_tickers:
             if consecutive_info_misses >= 5:
@@ -152,6 +153,8 @@ def cmd_ingest(args: argparse.Namespace) -> int:
                 consecutive_info_misses = 0
 
     ingested = 0
+    options_loaded = 0
+    skip_options = bool(getattr(args, "skip_options", False))
     for sym in target_tickers:
         snap = snapshots.get(sym)
         if snap is None:
@@ -176,6 +179,13 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             snap.float_shares = float(sec_fund["shares_outstanding"])
         short_summary = summarize_short_trends(finra_maps, sym, float_shares=snap.float_shares)
         earnings_sig = fetch_finnhub_earnings_signal(sym, as_of)
+        options_sig = (
+            OptionsFlowSummary().to_dict()
+            if skip_options
+            else fetch_options_flow(sym, snap.close, as_of, yf_session=yf_session, max_expirations=2)
+        )
+        if options_sig.get("has_options"):
+            options_loaded += 1
 
         record = {
             "ticker": sym,
@@ -184,6 +194,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             "sec": sec_profile,
             "short_interest": short_summary,
             "earnings": earnings_sig,
+            "options_flow": options_sig,
         }
         cache.upsert_record(as_of.isoformat(), sym, record)
         ingested += 1
@@ -208,6 +219,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
                 "pass2_long_qualifiers": sum(1 for x in pass2_selected if x["side"] == "LONG"),
                 "pass2_short_qualifiers": sum(1 for x in pass2_selected if x["side"] == "SHORT"),
                 "ingested_tickers": ingested,
+                "options_flow_loaded": options_loaded,
                 "macro": macro.to_dict(),
             },
             indent=2,
@@ -218,19 +230,32 @@ def cmd_ingest(args: argparse.Namespace) -> int:
 
 def _plain_english_summary(c: dict[str, Any]) -> str:
     direction = c["direction"]
-    action = "bullish (potential upside)" if direction == "LONG" else "bearish (potential downside)"
-    drivers = "; ".join(c.get("reasons", []))
-    explanation = (
-        f"Flagged as a {action} idea over a {c['horizon']} window because of: {drivers}. "
-        f"The suggested plan risks ${abs(c['ref_price'] - c['stop_price']):.2f}/share to target "
-        f"${abs(c['target_price'] - c['ref_price']):.2f}/share ({c['reward_risk_ratio']:.2f}x reward-to-risk)."
+    move = "go up" if direction == "LONG" else "go down"
+    risk_usd = abs(c["ref_price"] - c["stop_price"])
+    reward_usd = abs(c["target_price"] - c["ref_price"])
+    horizon_plain = (
+        "1 to 5 days"
+        if c["horizon"] == "1-5d"
+        else ("2 to 8 weeks" if c["horizon"] == "2-8w" else "1 to 6+ months")
     )
+    explanation = (
+        f"This is a {horizon_plain} idea expecting the stock to {move}. "
+        f"You risk ${risk_usd:.2f} per share to aim for ${reward_usd:.2f} per share in profit "
+        f"(${c['reward_risk_ratio']:.2f} of potential reward for every $1.00 risked)."
+    )
+    drivers = "; ".join(c.get("reasons", []))
     if direction == "SHORT" and "Accrual divergence" in drivers:
-        explanation += " In plain terms, reported profits are running far ahead of actual cash coming in."
+        explanation += " Reported profits are running far ahead of real cash coming in."
     elif direction == "SHORT" and "Altman Z" in drivers:
-        explanation += " In plain terms, balance-sheet ratios point to tighter financial footing, though you should confirm whether the company is a bank or still generating cash."
+        explanation += " Balance-sheet checks point to tight financial footing."
     elif direction == "LONG" and "FCF/EV" in drivers:
-        explanation += " In plain terms, the business generates strong free cash flow relative to its price while still growing sales."
+        explanation += " The business brings in strong free cash relative to its price while growing sales."
+    elif direction == "LONG" and "Quality Growth" in drivers:
+        explanation += " Sales are growing rapidly and real cash flow is backing up reported profits."
+    elif direction == "LONG" and "breakout" in drivers.lower():
+        explanation += " Buyers stepped in heavily and pushed the stock above recent highs."
+    elif direction == "SHORT" and "Breakdown" in drivers:
+        explanation += " Heavy selling pushed the stock below its recent price floor."
     return explanation
 
 
@@ -264,6 +289,23 @@ def _render_card_lines(c: dict[str, Any], b_idx: int) -> list[str]:
         ),
         f"- **Deterministic Drivers**: {'; '.join(c.get('reasons', []))}",
     ]
+    opt = c.get("options_flow") or {}
+    if opt.get("has_options"):
+        pc_str = f"{opt['put_call_volume_ratio']:.2f}" if opt.get("put_call_volume_ratio") is not None else "N/A"
+        iv_str = f"{opt['atm_iv'] * 100:.1f}%" if opt.get("atm_iv") is not None else "N/A"
+        spr_str = f"{opt['avg_atm_spread_pct'] * 100:.1f}%" if opt.get("avg_atm_spread_pct") is not None else "N/A"
+        liq_str = "Liquid" if opt.get("options_liquid") else "Thin/Wide"
+        lines.append(
+            f"- **Options Flow & Chain**: Bias `{opt.get('flow_bias', 'NEUTRAL')}` | "
+            f"P/C Vol `{pc_str}` | Call Vol `{opt.get('total_call_volume', 0):,}` / Put Vol `{opt.get('total_put_volume', 0):,}` | "
+            f"ATM IV `{iv_str}` | ATM Spread `{spr_str}` ({liq_str})"
+        )
+    pb = c.get("options_playbook") or {}
+    if pb.get("steps"):
+        side_word = "Call" if direction == "LONG" else "Put"
+        lines.append(f"- **How to Lay This Trade ({side_word} Options — Research Blueprint)**: {pb.get('recommended_vehicle', '')}")
+        for step in pb["steps"]:
+            lines.append(f"  - {step}")
     if c.get("warnings"):
         lines.append(f"- **Risk Flags**: {'; '.join(c['warnings'])}")
     if direction == "LONG":
@@ -486,12 +528,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_grade.add_argument("--date", default=None, help="As-of date YYYY-MM-DD (default: today)")
     p_grade.set_defaults(func=cmd_grade_ledger)
 
-    p_ingest = sub.add_parser("ingest", help="Ingest OHLCV, SEC EDGAR, FINRA Reg SHO, and optional macro feeds")
+    p_ingest = sub.add_parser("ingest", help="Ingest OHLCV, options chains/flow, SEC EDGAR, FINRA Reg SHO, and optional macro feeds")
     p_ingest.add_argument("--date", default=None, help="Run date YYYY-MM-DD (default: today)")
     p_ingest.add_argument("--smoke", action="store_true", help="Fast smoke ingestion on 13-ticker sample universe")
     p_ingest.add_argument("--tickers", default=None, help="Comma-separated ticker override")
     p_ingest.add_argument("--max-universe", type=int, default=0, help="Optional cap on Pass-1 universe size (0 = all US equities)")
     p_ingest.add_argument("--max-enrich", type=int, default=0, help="Optional cap on Pass-2 SEC enrichment count (default: universe.yaml)")
+    p_ingest.add_argument("--skip-options", action="store_true", help="Skip yfinance options-chain ingestion")
     p_ingest.set_defaults(func=cmd_ingest)
 
     p_screen = sub.add_parser("screen", help="Run Stage 1 deterministic 3-bucket screener")
