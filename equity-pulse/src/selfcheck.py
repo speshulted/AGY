@@ -107,7 +107,7 @@ def evaluate(
     lock_path: Path | None = None,
     life_index: Path | None = None,
     local_index: Path | None = None,
-    include: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10),
+    include: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11),
     probe_schtasks: bool = False,
 ) -> list[Check]:
     """Run the numbered checks (spec step 10) and return one Check per number in `include`."""
@@ -228,6 +228,16 @@ def evaluate(
                     out.append(Check(10, "PASS", "The scheduled task equity-pulse-daily is enabled."))
             except (OSError, subprocess.SubprocessError):
                 out.append(Check(10, "INFO", "Could not query the scheduled task."))
+
+    # 11. SEC contact address (ingest refuses to run without it)
+    if 11 in include:
+        from src.config import MissingSecUserAgent, require_sec_user_agent
+
+        try:
+            require_sec_user_agent()
+            out.append(Check(11, "PASS", "SEC contact address is set."))
+        except MissingSecUserAgent as exc:
+            out.append(Check(11, "FAIL", str(exc)))
     return sorted(out, key=lambda c: c.num)
 
 

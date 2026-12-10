@@ -71,7 +71,8 @@ def send_notifications(
     sent: list[str] = []
     errors: list[str] = []
     secrets = [s for s in (os.getenv("TELEGRAM_BOT_TOKEN", "").strip(), os.getenv("DISCORD_WEBHOOK_URL", "").strip(),
-                           os.getenv("SLACK_WEBHOOK_URL", "").strip(), os.getenv("SMTP_PASSWORD", "").strip()) if s]
+                           os.getenv("SLACK_WEBHOOK_URL", "").strip(), os.getenv("SMTP_PASSWORD", "").strip(),
+                           os.getenv("SMTP_PASS", "").strip()) if s]  # SMTP_PASS is the name the login reads
 
     discord_url = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
     if discord_url:
@@ -121,6 +122,6 @@ def send_notifications(
                 server.send_message(msg)
             sent.append("smtp")
         except Exception as exc:
-            errors.append(f"smtp: {exc}")
+            errors.append(f"smtp: {_redact(str(exc), secrets)}")
 
     return {"dry_run": False, "sent": sent, "errors": errors, "digest": digest}

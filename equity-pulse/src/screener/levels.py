@@ -109,4 +109,48 @@ def build_levels(
         "reward_risk_ratio": rr,
         "target_basis": basis,
         "risk_capped": raw_risk > close * max_risk_pct,
+        "levels_basis": levels_basis(direction, mid, stop, target, basis, raw_risk, close * max_risk_pct, market or {}),
     }
+
+
+LEVEL_NAMES = {
+    "high_20d": "20-day high", "high_55d": "55-day high", "high_52w": "52-week high",
+    "low_20d": "20-day low", "low_50d": "50-day low", "low_52w": "52-week low",
+    "measured_move_20d": "20-day measured move", "minimum": "minimum reward-to-risk",
+    "sma50": "50-day average", "sma200": "200-day average", "ema20": "20-day EMA",
+}
+
+
+def levels_basis(
+    direction: str,
+    mid: float,
+    stop: float,
+    target: float,
+    basis: str,
+    raw_risk: float,
+    risk_cap: float,
+    market: dict[str, Any],
+) -> str:
+    """One plain line for the card: how far the stop and target sit (percent and average daily ranges), what the target
+    is anchored to, and the chart levels standing between the price and the target (the analyst names them as hazards).
+    """
+    long_ = direction == "LONG"
+    atr = _num(market.get("atr14"))
+    stop_pct = abs(mid - stop) / mid * 100
+    tgt_pct = abs(target - mid) / mid * 100
+    stop_s = f"Stop {stop_pct:.1f}% away" + (f" ({abs(mid - stop) / atr:.2f} x its average daily range)" if atr else "")
+    if raw_risk > risk_cap + 1e-9:
+        stop_s += (f", capped at {risk_cap / mid * 100:.0f}% of the price (the volatility stop was "
+                   f"{raw_risk / mid * 100:.1f}% away, so normal swings can reach it)")
+    tgt_s = f"Target {tgt_pct:.1f}% away ({LEVEL_NAMES.get(basis, basis)})"
+    lo, hi = (mid, target) if long_ else (target, mid)
+    between: dict[float, str] = {}
+    for key in ("high_20d", "high_55d", "high_52w", "low_20d", "low_50d", "low_52w", "sma50", "sma200", "ema20"):
+        v = _num(market.get(key))
+        if v and lo + 0.005 < v < hi - 0.005:
+            between.setdefault(round(v, 2), LEVEL_NAMES[key])
+    parts = [stop_s, tgt_s]
+    if between:
+        ordered = sorted(between.items(), key=lambda kv: abs(kv[0] - mid))
+        parts.append("Between price and target: " + ", ".join(f"{name} {v:.2f}" for v, name in ordered))
+    return " · ".join(parts)

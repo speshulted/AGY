@@ -14,8 +14,23 @@ from typing import Any
 
 import yaml
 
-from src.config import CONFIG_PATH, DATA_DIR, REPORTS_DIR, load_env, load_universe_config
-from src.ingest.finra_short import fetch_recent_finra_regsho, fetch_recent_sec_ftd, summarize_short_trends
+from src.config import (
+    CONFIG_PATH,
+    DATA_DIR,
+    REPORTS_DIR,
+    MissingSecUserAgent,
+    load_env,
+    load_universe_config,
+    require_sec_user_agent,
+)
+from src.ingest.finra_short import (
+    FTD_MAX_AGE_DAYS,
+    _ftd_date,
+    fetch_recent_finra_regsho,
+    fetch_recent_sec_ftd,
+    ftd_recent_dates,
+    summarize_short_trends,
+)
 from src.ingest.macro_earnings import (
     earnings_reaction,
     fetch_eps_revision,
@@ -32,7 +47,7 @@ from src.ingest.market_data import (
     fetch_bulk_ohlcv_snapshots,
 )
 from src.ingest.options_flow import OptionsFlowSummary, fetch_options_flow, options_unavailable_text
-from src.ingest.sec_edgar import SecEdgarClient
+from src.ingest.sec_edgar import SecEdgarClient, sign_events_by_reaction
 from src.ingest.universe import fetch_us_equity_universe, select_fundamental_prescreen, select_pass2_candidates
 from src.ledger.store import SignalLedger, _closed_phrase
 from src.notify.push import send_notifications
@@ -179,9 +194,16 @@ def _post_enrich_estimate(runs_path: Path | None = None) -> float:
 def cmd_ingest(args: argparse.Namespace) -> int:
     stage_end = time.monotonic() + _stage_seconds_left()
     load_env()
+    # A lost .env must stop the run with one clear line, not a day of SEC 403s under a placeholder contact.
+    try:
+        require_sec_user_agent()
+    except MissingSecUserAgent as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     as_of = _parse_date(args.date)
     cfg = load_universe_config()
     sec_client = SecEdgarClient()
+    sec_client.cik_cache_path = DATA_DIR / "sec_ticker_map.json"  # saved copy, used when the SEC list download fails
     cache = MarketCacheStore()
 
     # Cache retention (fork Part B bug 6): run dates older than cache_keep_days are deleted before today's ingest.
@@ -192,7 +214,15 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     finra_days = 5 if args.smoke else 20
     finra_maps = fetch_recent_finra_regsho(as_of, lookback_trading_days=finra_days, report=feeds)
     # SEC fails-to-deliver (fork Part B bug 2): feeds ftd_spike, which the bucket 2 squeeze long requires
-    ftd_map = fetch_recent_sec_ftd(as_of, periods=1 if args.smoke else 2, report=feeds)
+    ftd_map = fetch_recent_sec_ftd(as_of, periods=1 if args.smoke else 2, report=feeds,
+                                   cache_dir=DATA_DIR / "sec_ftd")
+    ftd_dates = ftd_recent_dates(ftd_map, 5)
+    newest_ftd = _ftd_date(ftd_dates[0]) if ftd_dates else None
+    if newest_ftd is not None and (as_of - newest_ftd).days > FTD_MAX_AGE_DAYS:
+        feeds["ftd_status"] = f"fails-to-deliver data too old (ends {newest_ftd.isoformat()})"
+    else:
+        feeds["ftd_status"] = "ok" if ftd_dates else "no fails-to-deliver data loaded"
+    pass1_ftd = ftd_map if feeds["ftd_status"] == "ok" else None
 
     mode = "smoke" if args.smoke else ("custom" if args.tickers else "full_us_twopass")
     total_directory_size = 0
@@ -244,7 +274,8 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         max_enrich = args.max_enrich if args.max_enrich and args.max_enrich > 0 else cfg.max_pass2_enrich
         fund_slots = min(_full_scan_setting("fundamental_prescreen_slots", FUNDAMENTAL_PRESCREEN_SLOTS), max_enrich)
         equity_snaps = {s: snapshots[s] for s in all_symbols if s in snapshots}
-        pass2_selected = select_pass2_candidates(equity_snaps, finra_maps, cfg, max_enrich=max_enrich - fund_slots)
+        pass2_selected = select_pass2_candidates(equity_snaps, finra_maps, cfg, max_enrich=max_enrich - fund_slots,
+                                                 ftd=pass1_ftd, ftd_dates=ftd_dates)
         # Fundamentals-first path: fast-growing companies with no price trigger (review item 15)
         growth_by_cik = sec_client.fetch_revenue_growth_frames(as_of) if fund_slots > 0 else {}
         growth_by_ticker = {sym: growth_by_cik[cik] for sym, cik in cik_map.items() if cik in growth_by_cik}
@@ -255,7 +286,8 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         # Unused fundamentals slots go back to the price-trigger path
         if len(fund_selected) < fund_slots:
             pass2_selected = select_pass2_candidates(
-                equity_snaps, finra_maps, cfg, max_enrich=max_enrich - len(fund_selected))
+                equity_snaps, finra_maps, cfg, max_enrich=max_enrich - len(fund_selected),
+                ftd=pass1_ftd, ftd_dates=ftd_dates)
             chosen = {item["ticker"] for item in pass2_selected}
             fund_selected = [f for f in fund_selected if f["ticker"] not in chosen]
         fundamental_prescreen_count = len(fund_selected)
@@ -284,6 +316,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     post_need = _post_enrich_estimate()
     loop_started = time.monotonic()
     worked = 0
+    sec_ok = sec_failed = 0
     for pos, sym in enumerate(target_tickers):
         snap = snapshots.get(sym)
         if snap is None:
@@ -326,6 +359,13 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             dilution_lookback_days=cfg.dilution_lookback_days,
             max_form4_xmls=3 if args.smoke else FORM4_PARSE_CAP,
         )
+        status = str(sec_profile.get("sec_status") or "")
+        if status == "ok":
+            sec_ok += 1
+        elif status != "no SEC CIK for this ticker":  # a ticker with no SEC filer is not an SEC failure
+            sec_failed += 1
+        # 8-K 2.02 / 8.01 have no sign of their own: sign them by the stock's move after the filing (fork Part B bug 3)
+        sign_events_by_reaction(sec_profile.get("eight_k_events") or [], snap.recent_ohlc)
         # Backfill market_cap / enterprise_value from SEC XBRL if Yahoo .info was rate-limited
         sec_fund = sec_profile.get("fundamentals", {})
         if snap.market_cap is None and sec_fund.get("derived_market_cap"):
@@ -338,7 +378,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             snap.float_shares = float(sec_fund["shares_outstanding"])
             snap.float_estimated = True
         short_summary = summarize_short_trends(finra_maps, sym, ftd_records=ftd_map.get(sym),
-                                               float_shares=snap.float_shares)
+                                               float_shares=snap.float_shares, ftd_dates=ftd_dates, as_of=as_of)
         earnings_sig = merge_yahoo_earnings_date(
             fetch_finnhub_earnings_signal(sym, as_of, calendar=calendar), snap.days_to_earnings, as_of)
         if yahoo_ok:
@@ -382,6 +422,13 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         iwm_sma50=iwm_snap.sma50 if iwm_snap else None,
     )
     cache.upsert_record(as_of.isoformat(), "__MACRO__", macro.to_dict())
+
+    feeds.update({
+        "sec_profiles_ok": sec_ok,
+        "sec_profiles_failed": sec_failed,
+        "sec_blocked": bool(getattr(sec_client, "_blocked", False)),
+        "sec_ticker_list": getattr(sec_client, "cik_map_source", None),
+    })
 
     print(
         json.dumps(

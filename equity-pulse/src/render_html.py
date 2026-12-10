@@ -176,6 +176,7 @@ def _parse_cards_from_report(
                 "number_check": _extract_bullet(block, "Number Check"),
                 # The screen's own reasons, verbatim from the JSON: every driver keeps its number (review item 8)
                 "screen_reasons": [str(r) for r in (truth.get("reasons") or [])],
+                "levels_basis": truth.get("levels_basis"),
                 "sec_urls": truth.get("sec_urls", []),
                 "company_name": truth.get("company_name"),
                 "sector": truth.get("sector"),
@@ -185,6 +186,13 @@ def _parse_cards_from_report(
             }
         )
     return cards
+
+
+def _levels_line(card: dict[str, Any]) -> str:
+    """One muted line under the price ladder: stop and target distances and the chart levels in the way. Days whose
+    candidates JSON has no `levels_basis` print nothing."""
+    basis = card.get("levels_basis")
+    return f'<p class="muted levels-basis">{_esc(str(basis))}</p>' if basis else ""
 
 
 def _svg_price_ladder(card: dict[str, Any]) -> str:
@@ -434,6 +442,7 @@ def _render_card_html(c: dict[str, Any]) -> str:
       </div>
 
       {_svg_price_ladder(c)}
+      {_levels_line(c)}
 
       <div class="metrics-grid">
         <div><span class="m-lbl">Ref Price</span><strong>${c['ref_price']:.2f}</strong></div>

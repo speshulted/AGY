@@ -16,3 +16,5 @@ data/work/
 data/runs.jsonl
 data/setups.jsonl
 data/draft_*.md
+data/sec_ticker_map.json
+data/sec_ftd/

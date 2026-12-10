@@ -37,6 +37,13 @@ def real_data_untouched():
     assert not changed, f"tests changed real pipeline files: {changed[:5]}"
 
 
+@pytest.fixture(autouse=True)
+def test_sec_contact(monkeypatch):
+    """A test SEC contact, so ingest's contact check passes without reading the real .env value (.env loads with
+    override=False, so this value wins). Tests of the missing-contact path delete it themselves."""
+    monkeypatch.setenv("SEC_USER_AGENT", "EquityPulseTests tests@example.invalid")
+
+
 # Tests ported from the colleague fork that drive its Claude Code runner (`run_daily.py`). That runner is not part of
 # this repo (workflows/daily_scan.py runs the stages here), so those tests are skipped; the src/ tests in the same
 # files still run.

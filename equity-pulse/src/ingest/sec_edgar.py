@@ -3,22 +3,27 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import re
 import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
 import requests
 
 from src.config import get_sec_user_agent
 
-# 2.02 (results of operations) is any earnings release, good or bad: it is an EARNINGS catalyst whose sign comes
-# from the price gap (screen side), never assumed positive (fork Part B bug 3, 2026-12-10).
-POSITIVE_8K_ITEMS = {"1.01", "8.01"}
+# 2.02 (results of operations) is any earnings release, good or bad, and 8.01 (other events) is any press release:
+# neither has a sign of its own (fork Part B bug 3, 2026-12-10). classify_8k_items marks them EARNINGS / UNSIGNED and
+# sign_events_by_reaction signs them by how the stock moved after the filing (not by a later, unrelated gap).
+POSITIVE_8K_ITEMS = {"1.01"}
 EARNINGS_8K_ITEMS = {"2.02"}
+UNSIGNED_8K_ITEMS = {"8.01"}
+REACTION_THRESHOLD = 0.03  # a move of 3% or more from the close before the filing signs the event
 # 1.03 bankruptcy, 2.04 debt acceleration, 3.02 unregistered share sale (dilution) and 4.01 auditor change were
 # NEUTRAL in Ted's set, so a filing pairing 1.01 with 3.02 read as POSITIVE (review of his code, 2026-12-10).
 NEGATIVE_8K_ITEMS = {"1.02", "1.03", "2.04", "2.06", "3.01", "3.02", "4.01", "4.02"}
@@ -73,8 +78,10 @@ class Form4Transaction:
 class EightKEvent:
     filing_date: str
     items: list[str]
-    sentiment: str  # "POSITIVE" | "NEGATIVE" | "MIXED" | "EARNINGS" | "NEUTRAL"
+    sentiment: str  # "POSITIVE" | "NEGATIVE" | "MIXED" | "EARNINGS" | "UNSIGNED" | "NEUTRAL"
     filing_url: str = ""
+    sentiment_basis: str = ""  # set by sign_events_by_reaction for EARNINGS / UNSIGNED events
+    reaction_return: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -210,9 +217,10 @@ def parse_form4_xml(xml_text: str, filing_url: str = "") -> list[Form4Transactio
 
 
 def classify_8k_items(items: list[str]) -> str:
-    """Classify 8-K item codes into POSITIVE / NEGATIVE / MIXED / EARNINGS / NEUTRAL.
+    """Classify 8-K item codes into POSITIVE / NEGATIVE / MIXED / EARNINGS / UNSIGNED / NEUTRAL.
 
-    EARNINGS: an earnings release (2.02) with no other signed item; the screens sign it by the price gap."""
+    EARNINGS: an earnings release (2.02) with no other signed item. UNSIGNED: an other-events release (8.01) with no
+    other signed item. Ingest signs both by the price reaction after the filing (sign_events_by_reaction)."""
     normalized = {str(i).strip() for i in items if str(i).strip()}
     has_pos = bool(normalized & POSITIVE_8K_ITEMS)
     has_neg = bool(normalized & NEGATIVE_8K_ITEMS)
@@ -224,7 +232,41 @@ def classify_8k_items(items: list[str]) -> str:
         return "POSITIVE"
     if normalized & EARNINGS_8K_ITEMS:
         return "EARNINGS"
+    if normalized & UNSIGNED_8K_ITEMS:
+        return "UNSIGNED"
     return "NEUTRAL"
+
+
+def sign_events_by_reaction(
+    events: list[dict[str, Any]],
+    recent_ohlc: list[dict[str, Any]] | None,
+    threshold: float = REACTION_THRESHOLD,
+) -> list[dict[str, Any]]:
+    """Sign EARNINGS / UNSIGNED 8-K events (in place) by the stock's move after the filing.
+
+    prior = the last completed session dated before the filing; after = the first two sessions dated on or after it.
+    reaction = close of the last `after` session / prior close - 1. +threshold or more is POSITIVE, -threshold or less
+    is NEGATIVE, otherwise NEUTRAL. With no session since the filing the event keeps its label and says why.
+    """
+    bars = sorted((b for b in (recent_ohlc or []) if b.get("date") and b.get("close")), key=lambda b: str(b["date"]))
+    for ev in events:
+        if ev.get("sentiment") not in ("EARNINGS", "UNSIGNED"):
+            continue
+        fdate = str(ev.get("filing_date") or "")[:10]
+        prior = [b for b in bars if str(b["date"])[:10] < fdate]
+        after = [b for b in bars if str(b["date"])[:10] >= fdate][:2]
+        if not prior or not after:
+            ev["sentiment_basis"] = ("no completed session since the filing" if not after
+                                     else "no price before the filing to compare with")
+            ev["reaction_return"] = None
+            continue
+        ret = float(after[-1]["close"]) / float(prior[-1]["close"]) - 1.0
+        ev["reaction_return"] = round(ret, 4)
+        ev["sentiment"] = "POSITIVE" if ret >= threshold else ("NEGATIVE" if ret <= -threshold else "NEUTRAL")
+        ev["sentiment_basis"] = (f"stock moved {ret * 100:+.1f}% from the close before the filing to "
+                                 f"{str(after[-1]['date'])[:10]}")
+        ev["signed_by"] = "reaction"
+    return events
 
 
 def evaluate_baby_shelf(
@@ -657,7 +699,11 @@ class SecEdgarClient:
         user_agent: str | None = None,
         rate_per_sec: float = 8.0,
         timeout: float = 15.0,
+        cik_cache_path: Path | None = None,
     ) -> None:
+        # Saved copy of the SEC ticker list: written on each good download, read when a download fails (14 days max)
+        self.cik_cache_path = cik_cache_path
+        self.cik_map_source: str | None = None
         self.user_agent = user_agent or get_sec_user_agent()
         self.limiter = TokenBucketRateLimiter(rate_per_sec=rate_per_sec)
         self.timeout = timeout
@@ -705,15 +751,53 @@ class SecEdgarClient:
             try:
                 data = self._get(self.TICKERS_URL).json()
             except Exception as exc:  # an SEC hiccup must not end the whole ingest
+                saved = self._load_saved_cik_map()
+                if saved is not None:
+                    fetched, mapping = saved
+                    print(f"warning: SEC ticker list not loaded ({type(exc).__name__}); using the copy saved "
+                          f"{fetched}", file=sys.stderr)
+                    self.cik_map_source = f"saved copy {fetched}"
+                    self._cik_map = mapping
+                    return self._cik_map
                 print(f"warning: SEC ticker map not loaded ({type(exc).__name__}: {exc}); "
                       "SEC filings are unavailable for this run", file=sys.stderr)
+                self.cik_map_source = "unavailable"
                 return {}  # not cached: a later call retries
             self._cik_map = {
                 str(entry["ticker"]).upper(): int(entry["cik_str"])
                 for entry in data.values()
                 if "ticker" in entry and "cik_str" in entry
             }
+            self.cik_map_source = "live"
+            self._save_cik_map(self._cik_map)
         return self._cik_map
+
+    SAVED_CIK_MAP_MAX_AGE_DAYS = 14
+
+    def _save_cik_map(self, mapping: dict[str, int]) -> None:
+        if not self.cik_cache_path or not mapping:
+            return
+        try:
+            path = Path(self.cik_cache_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            tmp.write_text(json.dumps({"fetched": dt.date.today().isoformat(), "map": mapping}), encoding="utf-8")
+            tmp.replace(path)
+        except OSError as exc:
+            print(f"warning: could not save the SEC ticker list ({type(exc).__name__})", file=sys.stderr)
+
+    def _load_saved_cik_map(self) -> tuple[str, dict[str, int]] | None:
+        if not self.cik_cache_path:
+            return None
+        try:
+            raw = json.loads(Path(self.cik_cache_path).read_text(encoding="utf-8"))
+            fetched = dt.date.fromisoformat(str(raw["fetched"]))
+            mapping = {str(k).upper(): int(v) for k, v in raw["map"].items()}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+        if (dt.date.today() - fetched).days > self.SAVED_CIK_MAP_MAX_AGE_DAYS or not mapping:
+            return None
+        return fetched.isoformat(), mapping
 
     def fetch_submissions(self, cik: int) -> dict[str, Any]:
         return self._get(self.SUBMISSIONS_URL.format(cik=cik)).json()
@@ -752,6 +836,8 @@ class SecEdgarClient:
             }
 
         if cik is None:
+            if not cik_map:  # the ticker list itself failed: unknown, not "no filings"
+                return _empty(None, "SEC ticker list not loaded")
             return _empty(False, "no SEC CIK for this ticker")
         try:
             sub = self.fetch_submissions(cik)

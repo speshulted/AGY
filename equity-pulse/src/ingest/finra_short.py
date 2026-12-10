@@ -7,6 +7,7 @@ import io
 import sys
 import zipfile
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -100,9 +101,12 @@ def parse_sec_ftd_text(text: str) -> dict[str, list[FtdRecord]]:
         symbol = parts[2].strip().upper()
         try:
             qty = int(round(float(parts[3].strip())))
-            price = float(parts[5].strip() or 0.0)
         except ValueError:
             continue
+        try:  # a row whose price does not parse keeps its quantity (the spike rule reads only the quantity)
+            price = float(parts[5].strip() or 0.0)
+        except ValueError:
+            price = 0.0
         rec = FtdRecord(
             settlement_date=sdate,
             cusip=cusip,
@@ -115,15 +119,37 @@ def parse_sec_ftd_text(text: str) -> dict[str, list[FtdRecord]]:
     return by_symbol
 
 
+def ftd_recent_dates(ftd_map: dict[str, list[FtdRecord]], n: int = 5) -> list[str]:
+    """The `n` newest settlement dates in the loaded fails-to-deliver data, newest first (YYYYMMDD strings)."""
+    dates = {r.settlement_date for recs in ftd_map.values() for r in recs}
+    return sorted(dates, reverse=True)[:n]
+
+
+FTD_MAX_AGE_DAYS = 60
+
+
+def _ftd_date(s: str) -> dt.date | None:
+    try:
+        return dt.datetime.strptime(str(s)[:8], "%Y%m%d").date()
+    except ValueError:
+        return None
+
+
 def summarize_short_trends(
     daily_maps: list[dict[str, FinraShortRecord]],
     symbol: str,
     ftd_records: list[FtdRecord] | None = None,
     float_shares: float | None = None,
+    ftd_dates: list[str] | None = None,
+    as_of: dt.date | None = None,
 ) -> dict[str, Any]:
     """Compute latest short-vol ratio, 5d vs 20d short-vol trend, and FTD spike flag.
 
     `daily_maps` should be ordered newest-first (index 0 = most recent trading day).
+    `ftd_dates` (the newest settlement dates in the whole FTD file, from `ftd_recent_dates`) and `as_of` keep old
+    fails out of the spike: a symbol's newest fail counts only when it is on one of those dates (a symbol missing
+    from the newest dates has no fails outstanding), and data ending more than FTD_MAX_AGE_DAYS before `as_of`
+    never sets the spike.
     """
     sym = symbol.upper()
     ratios = [m[sym].short_vol_ratio for m in daily_maps if sym in m]
@@ -134,14 +160,25 @@ def summarize_short_trends(
 
     latest_ftd_qty = 0
     ftd_spike = False
+    ftd_latest_date: str | None = None
+    newest_overall = ftd_dates[0] if ftd_dates else None
+    ftd_status = "ok" if (ftd_records or ftd_dates) else "no fails-to-deliver data loaded"
+    too_old = False
+    if newest_overall and as_of is not None:
+        nd = _ftd_date(newest_overall)
+        if nd is not None and (as_of - nd).days > FTD_MAX_AGE_DAYS:
+            too_old = True
+            ftd_status = f"fails-to-deliver data too old (ends {nd.isoformat()})"
     if ftd_records:
         ordered = sorted(ftd_records, key=lambda r: r.settlement_date)
-        latest_ftd_qty = ordered[-1].quantity_fails
+        ftd_latest_date = ordered[-1].settlement_date
+        current = not ftd_dates or ftd_latest_date in ftd_dates
+        latest_ftd_qty = ordered[-1].quantity_fails if current else 0
         mean_qty = sum(r.quantity_fails for r in ordered) / len(ordered)
         pct_float = (latest_ftd_qty / float_shares) if float_shares and float_shares > 0 else 0.0
         ftd_spike = bool(
-            (latest_ftd_qty >= 50_000 and latest_ftd_qty >= 2.0 * max(mean_qty, 1.0))
-            or pct_float >= 0.005
+            not too_old and latest_ftd_qty > 0
+            and ((latest_ftd_qty >= 50_000 and latest_ftd_qty >= 2.0 * max(mean_qty, 1.0)) or pct_float >= 0.005)
         )
 
     return {
@@ -151,6 +188,9 @@ def summarize_short_trends(
         "rising_short_trend": rising_short_trend,
         "latest_ftd_shares": latest_ftd_qty,
         "ftd_spike": ftd_spike,
+        "ftd_latest_date": ftd_latest_date,
+        "ftd_as_of": newest_overall,
+        "ftd_status": ftd_status,
         "short_or_ftd_spike": bool((latest_ratio is not None and latest_ratio >= 0.55) or ftd_spike),
     }
 
@@ -231,34 +271,62 @@ def fetch_recent_sec_ftd(
     periods: int = 2,
     timeout: float = 30.0,
     report: dict[str, Any] | None = None,
+    cache_dir: Path | None = None,
 ) -> dict[str, list[FtdRecord]]:
     """Download the newest `periods` SEC fails-to-deliver files and merge them by symbol (fork Part B bug 2: the
-    parser had no caller, so `ftd_spike` was always False and the bucket 2 squeeze long could never fire)."""
+    parser had no caller, so `ftd_spike` was always False and the bucket 2 squeeze long could never fire).
+
+    A published half-month file never changes, so with `cache_dir` each good zip is saved once
+    (`cnsfails<yyyymm><half>.zip`) and read from disk on later runs."""
     session = requests.Session()
     session.headers.update({"User-Agent": get_sec_user_agent(warn=False)})
     merged: dict[str, list[FtdRecord]] = {}
     loaded: list[str] = []
+    from_disk: list[str] = []
     errors: list[str] = []
     for yyyymm, half in _ftd_periods(as_of, periods):
         if len(loaded) >= periods:
             break
+        key = f"{yyyymm}{half}"
         url = SEC_FTD_URL.format(yyyymm=yyyymm, half=half)
+        saved = Path(cache_dir) / f"cnsfails{key}.zip" if cache_dir else None
         try:
-            resp = session.get(url, timeout=timeout)
-            if resp.status_code == 404:
-                continue  # not published yet
-            if resp.status_code != 200:
-                errors.append(f"{yyyymm}{half}: HTTP {resp.status_code}")
-                continue
-            with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+            content: bytes | None = None
+            if saved is not None and saved.exists():
+                try:
+                    content = saved.read_bytes()
+                    zipfile.ZipFile(io.BytesIO(content)).testzip()
+                    from_disk.append(key)
+                except (OSError, zipfile.BadZipFile):
+                    content = None  # a damaged copy is downloaded again
+            if content is None:
+                resp = session.get(url, timeout=timeout)
+                if resp.status_code == 404:
+                    continue  # not published yet
+                if resp.status_code != 200:
+                    errors.append(f"{key}: HTTP {resp.status_code}")
+                    continue
+                content = resp.content
+                zipfile.ZipFile(io.BytesIO(content)).testzip()  # a bad body raises before it is saved
+                if saved is not None:
+                    try:
+                        saved.parent.mkdir(parents=True, exist_ok=True)
+                        tmp = saved.with_suffix(".zip.tmp")
+                        tmp.write_bytes(content)
+                        tmp.replace(saved)
+                    except OSError as exc:
+                        errors.append(f"{key}: not saved ({type(exc).__name__})")
+            with zipfile.ZipFile(io.BytesIO(content)) as zf:
                 text = zf.read(zf.namelist()[0]).decode("latin-1", errors="replace")
             for sym, recs in parse_sec_ftd_text(text).items():
                 merged.setdefault(sym, []).extend(recs)
-            loaded.append(f"{yyyymm}{half}")
+            loaded.append(key)
         except Exception as exc:
-            errors.append(f"{yyyymm}{half}: {type(exc).__name__}")
+            errors.append(f"{key}: {type(exc).__name__}")
+    newest = ftd_recent_dates(merged, 1)
     if report is not None:
-        report.update({"ftd_periods_loaded": loaded, "ftd_errors": errors[:3], "ftd_symbols": len(merged)})
+        report.update({"ftd_periods_loaded": loaded, "ftd_periods_from_disk": from_disk, "ftd_errors": errors[:3],
+                       "ftd_symbols": len(merged), "ftd_newest_date": newest[0] if newest else None})
     if not loaded:
         print("warning: SEC fails-to-deliver: no file loaded" + (f" ({'; '.join(errors[:3])})" if errors else ""),
               file=sys.stderr)

@@ -42,6 +42,7 @@ def _run(monkeypatch, tmp_path, n: int, left_sec: float, post_sec: float = 60.0)
     monkeypatch.setattr(cli, "SecEdgarClient", FakeSec)
     monkeypatch.setattr(cli, "MarketCacheStore", lambda: db)
     monkeypatch.setattr(cli, "fetch_recent_finra_regsho", lambda *a, **k: [])
+    monkeypatch.setattr(cli, "fetch_recent_sec_ftd", lambda *a, **k: {})  # no network, no write to the real data dir
     monkeypatch.setattr(cli, "fetch_batch_market_snapshots", lambda ts: snaps)
     monkeypatch.setattr(cli, "_build_yf_session", lambda: None)
     monkeypatch.setattr(cli, "fetch_finnhub_calendar_bulk", lambda as_of: None)

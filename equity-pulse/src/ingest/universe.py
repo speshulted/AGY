@@ -120,6 +120,8 @@ def select_pass2_candidates(
     finra_maps: list[dict[str, Any]],
     cfg: UniverseConfig,
     max_enrich: int = 150,
+    ftd: dict[str, list[Any]] | None = None,
+    ftd_dates: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Pass-1 deterministic pre-screener selecting balanced Long & Short candidates for Pass-2 SEC enrichment.
 
@@ -155,7 +157,8 @@ def select_pass2_candidates(
         gap_pct = float(d.get("gap_pct") or 0.0)
         atr_ext = d.get("atr_extension")
 
-        short_info = summarize_short_trends(finra_maps, sym)
+        short_info = summarize_short_trends(finra_maps, sym, ftd_records=(ftd or {}).get(sym), ftd_dates=ftd_dates,
+                                            float_shares=d.get("float_shares"))
         short_ratio = float(short_info.get("latest_short_vol_ratio") or 0.0)
         rising_short = bool(short_info.get("rising_short_trend"))
 
@@ -182,6 +185,9 @@ def select_pass2_candidates(
             if short_ratio > 0.50:
                 long_score += 42.0 + (short_ratio - 0.50) * 40.0
                 long_tags.append("b2_squeeze_reclaim_long")
+                if short_info.get("ftd_spike"):  # the bucket 2 squeeze long needs it, so rank those first
+                    long_score += 8.0
+                    long_tags.append("ftd_spike")
             elif rvol >= 1.5:
                 long_score += 24.0
                 long_tags.append("b2_ema20_reclaim_long")

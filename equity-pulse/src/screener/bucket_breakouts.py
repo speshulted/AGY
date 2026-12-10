@@ -17,6 +17,14 @@ def _build_levels(direction: str, close: float, atr14: float | None, min_rr: flo
     return build_levels(direction, close, max(1.25 * atr, close * 0.025), 1, market, min_rr, entry_band=0.01)
 
 
+def _reaction_phrase(ev: dict[str, Any]) -> str:
+    """'an 8-K (2.02) the stock rose 6.2% on' for an event signed by its price reaction."""
+    items = ", ".join(i for i in (ev.get("items") or []) if i in ("2.02", "8.01")) or ", ".join(ev.get("items") or [])
+    ret = float(ev.get("reaction_return") or 0.0)
+    verb = "rose" if ret >= 0 else "fell"
+    return f"an 8-K ({items}) the stock {verb} {abs(ret) * 100:.1f}% on"
+
+
 def _format_options_driver(opt: dict[str, Any], side: str) -> str:
     pc = opt.get("put_call_volume_ratio")
     iv = opt.get("atm_iv")
@@ -56,12 +64,15 @@ def score_bucket_1(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
     is_micro_cap = cfg.min_market_cap <= mcap <= cfg.micro_cap_upper
     dilution = sec.get("dilution", {})
     eight_ks = sec.get("eight_k_events", [])
-    has_pos_8k = any(ev.get("sentiment") == "POSITIVE" for ev in eight_ks)
-    has_neg_8k = any(ev.get("sentiment") == "NEGATIVE" for ev in eight_ks)
-    # An earnings release (8-K 2.02) is signed by the price gap: good news on a gap up, bad news on a gap down.
-    has_earn_8k = any(ev.get("sentiment") == "EARNINGS" or "2.02" in (ev.get("items") or []) for ev in eight_ks)
-    earnings_up = bool(has_earn_8k and gap_pct > 0)
-    earnings_down = bool(has_earn_8k and gap_pct < -0.04)
+    # 8-K 2.02 / 8.01 carry no sign of their own; ingest signs them by the stock's move after the filing
+    # (sec_edgar.sign_events_by_reaction), so a bad results release followed days later by a gap up is not a long.
+    item_pos = [ev for ev in eight_ks if ev.get("sentiment") == "POSITIVE" and ev.get("signed_by") != "reaction"]
+    item_neg = [ev for ev in eight_ks if ev.get("sentiment") == "NEGATIVE" and ev.get("signed_by") != "reaction"]
+    react_pos = [ev for ev in eight_ks if ev.get("sentiment") == "POSITIVE" and ev.get("signed_by") == "reaction"]
+    react_neg = [ev for ev in eight_ks if ev.get("sentiment") == "NEGATIVE" and ev.get("signed_by") == "reaction"]
+    has_pos_8k = bool(item_pos or react_pos)
+    has_neg_8k = bool(item_neg)
+    earnings_down = bool(react_neg)
 
     candidates: list[dict[str, Any]] = []
 
@@ -70,7 +81,7 @@ def score_bucket_1(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
         (high_20d is not None and close > high_20d)
         or (high_55d is not None and close > high_55d)
     )
-    catalyst_gap = bool(gap_pct > 0.04 and (has_pos_8k or earnings_up))
+    catalyst_gap = bool(gap_pct > 0.04 and has_pos_8k)
     trend_aligned = bool(sma50 is not None and sma200 is not None and close > sma50 > sma200)
     extension_ok = bool(atr_ext is None or atr_ext <= 2.5)
 
@@ -87,8 +98,8 @@ def score_bucket_1(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
             reasons.append("20d breakout close")
         if catalyst_gap:
             score += 12.0
-            reasons.append(f"Gap {gap_pct * 100:.1f}% on positive 8-K" if has_pos_8k
-                           else f"Gap {gap_pct * 100:.1f}% on earnings 8-K")
+            reasons.append(f"Gap {gap_pct * 100:.1f}% on positive 8-K" if item_pos
+                           else f"Gap {gap_pct * 100:.1f}% with {_reaction_phrase(react_pos[0])}")
 
         if is_micro_cap and dilution.get("has_active_shelf_90d"):
             score -= 20.0
@@ -162,7 +173,7 @@ def score_bucket_1(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
             reasons.append("Negative 8-K filing")
         elif earnings_down:
             score += 8.0
-            reasons.append(f"Earnings 8-K with gap down {gap_pct * 100:.1f}%")
+            reasons.append(_reaction_phrase(react_neg[0])[0].upper() + _reaction_phrase(react_neg[0])[1:])
         if market.get("failed_earnings_reaction"):
             score += 8.0
             reasons.append("Failed earnings reaction")

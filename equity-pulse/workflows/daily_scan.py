@@ -135,6 +135,13 @@ else:
     uni, wb = stats.get("universe_scanned"), stats.get("pass1_ohlcv_loaded")
     if not outage and (not uni or wb is None or float(wb) / float(uni) < 0.5):
         outage = f"only {wb} of {uni} stocks got prices"
+    # SEC outage: the analysts and the critic lean on filings, so a run where most SEC reads failed is not a brief.
+    # Tickers with no SEC filer are not counted; a small run (under 20 tickers) is never called an outage on this.
+    feeds = stats.get("feeds") or {}
+    sec_ok, sec_bad = feeds.get("sec_profiles_ok"), feeds.get("sec_profiles_failed")
+    if not outage and isinstance(sec_ok, int) and isinstance(sec_bad, int) and sec_ok + sec_bad >= 20 \
+            and sec_ok < (sec_ok + sec_bad) / 2:
+        outage = f"SEC filings loaded for only {sec_ok} of {sec_ok + sec_bad} stocks"
 
 if outage:
     log(f"FEED OUTAGE: {outage}")

@@ -156,3 +156,21 @@ def get_sec_user_agent(warn: bool = True) -> str:
               "'EquityPulseResearch/0.1 (contact@example.com)'. Set SEC_USER_AGENT='Name email@domain' in .env.",
               file=sys.stderr)
     return FALLBACK_SEC_USER_AGENT
+
+
+class MissingSecUserAgent(RuntimeError):
+    """SEC_USER_AGENT is empty or still the placeholder; the SEC blocks requests without a real contact."""
+
+
+MISSING_SEC_USER_AGENT_MSG = ("SEC_USER_AGENT is not set: add a real contact address to .env, for example "
+                              "SEC_USER_AGENT='Your Name you@example.org' (SEC blocks requests without one)")
+
+
+def require_sec_user_agent() -> str:
+    """The real SEC contact, or MissingSecUserAgent. Ingest calls this first, so a lost .env stops the run with one
+    clear line instead of a day of 403s under the placeholder."""
+    load_env()
+    ua = os.getenv("SEC_USER_AGENT", "").strip()
+    if not ua or "example.com" in ua.lower():
+        raise MissingSecUserAgent(MISSING_SEC_USER_AGENT_MSG)
+    return ua

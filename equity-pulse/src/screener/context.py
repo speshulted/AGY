@@ -92,6 +92,8 @@ def _eight_k(ev: dict[str, Any]) -> dict[str, Any]:
         "items": items,
         "item_meanings": [EIGHT_K_ITEMS.get(i, "other item") for i in items],
         "sentiment": ev.get("sentiment") or None,
+        "sentiment_basis": ev.get("sentiment_basis") or None,
+        "reaction_return": ev.get("reaction_return"),
         "filing_url": ev.get("filing_url") or None,
     }
 

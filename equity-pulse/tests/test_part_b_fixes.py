@@ -60,39 +60,46 @@ def test_every_built_level_set_meets_the_minimum_rr() -> None:
                     assert reward / risk >= 1.95
 
 
-# ---- 3. 8-K 2.02 signed by the gap ---------------------------------------------------------------------------
+# ---- 3. 8-K 2.02 signed by the price reaction after the filing ---------------------------------------------
 
-def _b1_record(gap: float, items: list[str]) -> dict:
+def _b1_record(gap: float, items: list[str], reaction: float | None = None) -> dict:
     close = 50.0
+    ev = {"filing_date": "2026-12-09", "items": items, "sentiment": sec_edgar.classify_8k_items(items)}
+    if reaction is not None:  # what ingest's sign_events_by_reaction writes
+        ev.update(sentiment="POSITIVE" if reaction >= 0.03 else ("NEGATIVE" if reaction <= -0.03 else "NEUTRAL"),
+                  reaction_return=reaction, signed_by="reaction")
     return {
         "ticker": "TEST",
         "market": {"close": close, "sma50": 45.0 if gap > 0 else 55.0, "sma200": 40.0 if gap > 0 else 60.0,
                    "high_20d": 48.0, "high_55d": 49.0, "low_20d": 52.0, "low_50d": 53.0, "rvol_20d": 3.0,
                    "gap_pct": gap, "atr14": 1.5, "atr_extension": 1.0, "market_cap": 2e9, "high_52w": 70.0,
                    "low_52w": 20.0},
-        "sec": {"eight_k_events": [{"filing_date": "2026-12-09", "items": items,
-                                    "sentiment": sec_edgar.classify_8k_items(items)}]},
+        "sec": {"eight_k_events": [ev]},
     }
 
 
-def test_earnings_8k_with_gap_up_is_a_long_catalyst() -> None:
+def test_earnings_8k_with_rise_after_filing_is_a_long_catalyst() -> None:
     from src.config import load_universe_config
     from src.screener.bucket_breakouts import score_bucket_1
 
-    rec = _b1_record(0.06, ["2.02", "9.01"])
+    rec = _b1_record(0.06, ["2.02", "9.01"], reaction=0.062)
     rec["market"]["high_20d"] = rec["market"]["high_55d"] = 55.0  # no price breakout: only the gap can trigger
     out = score_bucket_1(rec, load_universe_config())
-    assert any("on earnings 8-K" in " ".join(c["reasons"]) for c in out if c["direction"] == "LONG")
+    assert any("the stock rose 6.2% on" in " ".join(c["reasons"]) for c in out if c["direction"] == "LONG")
+    # not yet signed (no session since the filing): no catalyst from it
+    rec2 = _b1_record(0.06, ["2.02", "9.01"])
+    rec2["market"]["high_20d"] = rec2["market"]["high_55d"] = 55.0
+    assert not [c for c in score_bucket_1(rec2, load_universe_config()) if c["direction"] == "LONG"]
 
 
-def test_earnings_8k_with_gap_down_is_a_short_catalyst_not_a_long() -> None:
+def test_earnings_8k_with_fall_after_filing_is_a_short_catalyst_not_a_long() -> None:
     from src.config import load_universe_config
     from src.screener.bucket_breakouts import score_bucket_1
 
-    out = score_bucket_1(_b1_record(-0.07, ["2.02"]), load_universe_config())
+    out = score_bucket_1(_b1_record(-0.07, ["2.02"], reaction=-0.074), load_universe_config())
     assert not [c for c in out if c["direction"] == "LONG"]
     shorts = [c for c in out if c["direction"] == "SHORT"]
-    assert shorts and any("Earnings 8-K with gap down" in r for r in shorts[0]["reasons"])
+    assert shorts and any("the stock fell 7.4% on" in r for r in shorts[0]["reasons"])
 
 
 # ---- 2. fails-to-deliver ---------------------------------------------------------------------------------------
