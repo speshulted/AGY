@@ -165,7 +165,7 @@ Create:
 - `.agents/AGENTS.md`: Standing invariants (never invent financial metrics outside `candidates_YYYY-MM-DD.json`, enforce `do_not_trade` blocklist, require `R:R >= 2.0`, require invalidation/squeeze hazards on every setup).
 - `.agents/skills/market-screener/SKILL.md` and `.agents/skills/sec-forensics/SKILL.md`: Concise operational skills for the CLI and SEC filing forensics (Form 4 footnotes, 8-K item taxonomy, S-3 baby-shelf rules).
 - `.agents/agents/catalyst-swing-analyst.md`, `.agents/agents/forensic-fundamental-analyst.md`, and `.agents/agents/risk-critic.md`: Specialized Markdown subagents.
-- `workflows/daily_scan.py`: `run_workflow` script executing Stage 1 (`cli.py grade-ledger && cli.py ingest && cli.py screen`), Stage 2 (parallel `catalyst-swing-analyst` + `forensic-fundamental-analyst`), and Stage 3 (`risk-critic` + `cli.py validate-report` + `cli.py record-ledger` + `cli.py notify`).
+- `workflows/daily_scan.py`: `run_workflow` script executing Stage 1 (`cli.py grade-ledger && cli.py ingest && cli.py screen`), Stage 2 (one analyst pass per candidate, strongest first, plus the open-picks news check), and Stage 3 (`risk-critic` + `cli.py repair-report` + `cli.py validate-report` + `cli.py record-ledger` + `cli.py render-html` + `cli.py log-run` + `cli.py notify`). See `docs/INTEGRATION_2026-12-10.md`.
 - `scripts/install_schedule.sh`: Helper to register a weekday `30 7 * * 1-5` (`TZ=America/New_York`, NYSE holiday-aware) schedule (plus instructions for Antigravity Automations).
 
 ## 5. Verification Definition of Done

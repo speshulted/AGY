@@ -5,13 +5,40 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import sys
+import time
 from pathlib import Path
+from time import time as _wall_time  # Unix time, for the driver's stage deadline (tests replace `time` with a clock)
 from typing import Any
 
-from src.config import DATA_DIR, REPORTS_DIR, load_env, load_universe_config
-from src.ingest.finra_short import fetch_recent_finra_regsho, summarize_short_trends
-from src.ingest.macro_earnings import fetch_finnhub_earnings_signal, fetch_macro_context
+import yaml
+
+from src.config import (
+    CONFIG_PATH,
+    DATA_DIR,
+    REPORTS_DIR,
+    MissingSecUserAgent,
+    load_env,
+    load_universe_config,
+    require_sec_user_agent,
+)
+from src.ingest.finra_short import (
+    FTD_MAX_AGE_DAYS,
+    _ftd_date,
+    fetch_recent_finra_regsho,
+    fetch_recent_sec_ftd,
+    ftd_recent_dates,
+    summarize_short_trends,
+)
+from src.ingest.macro_earnings import (
+    earnings_reaction,
+    fetch_eps_revision,
+    fetch_finnhub_calendar_bulk,
+    fetch_finnhub_earnings_signal,
+    fetch_macro_context,
+    merge_yahoo_earnings_date,
+)
 from src.ingest.market_data import (
     MarketCacheStore,
     _build_yf_session,
@@ -19,18 +46,45 @@ from src.ingest.market_data import (
     fetch_batch_market_snapshots,
     fetch_bulk_ohlcv_snapshots,
 )
-from src.ingest.options_flow import OptionsFlowSummary, fetch_options_flow
-from src.ingest.sec_edgar import SecEdgarClient
-from src.ingest.universe import fetch_us_equity_universe, select_pass2_candidates
-from src.ledger.store import SignalLedger
+from src.ingest.options_flow import OptionsFlowSummary, fetch_options_flow, options_unavailable_text
+from src.ingest.sec_edgar import SecEdgarClient, sign_events_by_reaction
+from src.ingest.universe import fetch_us_equity_universe, select_fundamental_prescreen, select_pass2_candidates
+from src.ledger.store import SignalLedger, _closed_phrase
 from src.notify.push import send_notifications
 from src.render_html import write_report_dashboard
+from src.setup_stamp import compute_setup_hash, record_setup_if_new
 from src.screener.bucket_breakouts import score_bucket_1
 from src.screener.bucket_fundamentals import score_bucket_3
 from src.screener.bucket_swings import score_bucket_2
 from src.screener.filters import passes_cooldown_filter, passes_universe_filter
 from src.tls import configure_system_tls
 from src.validate import validate_report
+
+
+FORM4_PARSE_CAP = 20  # newest Form 4 filings (last 14 days) parsed per ticker; was 6. SEC pacing: sec_edgar.py limiter
+FUNDAMENTAL_PRESCREEN_SLOTS = 40  # defaults; universe.yaml full_scan overrides
+PASS2_TIME_BUDGET_SEC = 15 * 60
+PASS2_MIN_ENRICH = 120  # floor the time budget never cuts below
+# Pass 2 stops (floor or not) only when the next name plus the work after enrichment would run ingest past its stage
+# limit (Sol re-audit 2026-12-03). The next name is expected to take the running mean of the names so far (this prior
+# before the first: about the re-audit's 31 min / 120 names). The work after enrichment (the macro step and, in cold
+# start, the screen, which shares that limit: run_daily.py INGEST_TIMEOUT, screen_budget) is the slowest of the last
+# 10 measured runs, else POST_ENRICH_DEFAULT_SEC: 3 min, not measured yet, chosen as conservative (the screen scores
+# cached records locally; the macro step is one benchmark read).
+PASS2_TICKER_PRIOR_SEC = 15.0
+POST_ENRICH_DEFAULT_SEC = 180.0
+# Used when ingest runs without the driver (no EP_INGEST_STAGE_DEADLINE): run_daily.py INGEST_TIMEOUT.
+INGEST_STAGE_LIMIT_SEC = 35 * 60
+
+
+def _full_scan_setting(key: str, default: float) -> Any:
+    """A full_scan setting from universe.yaml (read here so config.py stays the grading worker's file)."""
+    try:
+        raw = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8")) or {}
+        val = (raw.get("full_scan") or {}).get(key)
+        return type(default)(val) if val is not None else default
+    except Exception:
+        return default
 
 
 def _parse_date(date_str: str | None) -> dt.date:
@@ -40,35 +94,67 @@ def _parse_date(date_str: str | None) -> dt.date:
 def _fetch_yf_history_bars(ticker: str, start_date_iso: str) -> list[dict[str, Any]]:
     import yfinance as yf
 
-    df = yf.download(ticker, start=start_date_iso, interval="1d", auto_adjust=False, progress=False)
+    # OHLC as traded (yfinance adjusts it for splits only), plus the dividend-adjusted close for total return and
+    # the split ratios, which the grader uses to rescale a pick's levels (src/ledger/store.py bar contract).
+    df = yf.download(ticker, start=start_date_iso, interval="1d", auto_adjust=False, actions=True, progress=False)
+    return _bars_from_download(df)
+
+
+def _bars_from_download(df: Any, now: dt.datetime | None = None) -> list[dict[str, Any]]:
+    """yfinance daily frame -> bar dicts. During the session today's unfinished bar is dropped, so a 10:30 or 13:30
+    retry run never grades (or closes) a pick, or its IWM / SPY leg, on a mid-day price."""
+    from src.ingest.market_data import drop_in_progress_bar
+
     if df is None or df.empty:
         return []
+    df, _ = drop_in_progress_bar(df, now)
+    if df is None or df.empty:
+        return []
+
+    def _val(row: Any, col: str) -> float | None:
+        if col not in row.index.get_level_values(0):
+            return None
+        v = row[col]
+        v = v.iloc[0] if hasattr(v, "iloc") else v
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        return None if f != f else f  # NaN -> None
+
     bars: list[dict[str, Any]] = []
     for idx, row in df.iterrows():
         d_str = idx.strftime("%Y-%m-%d") if hasattr(idx, "strftime") else str(idx)[:10]
-        bars.append(
-            {
-                "date": d_str,
-                "high": float(row["High"].iloc[0] if hasattr(row["High"], "iloc") else row["High"]),
-                "low": float(row["Low"].iloc[0] if hasattr(row["Low"], "iloc") else row["Low"]),
-                "close": float(row["Close"].iloc[0] if hasattr(row["Close"], "iloc") else row["Close"]),
-            }
-        )
+        bar: dict[str, Any] = {
+            "date": d_str,
+            "open": _val(row, "Open"),
+            "high": _val(row, "High"),
+            "low": _val(row, "Low"),
+            "close": _val(row, "Close"),
+            "adj_close": _val(row, "Adj Close"),
+            "volume": _val(row, "Volume"),
+        }
+        if None in (bar["open"], bar["high"], bar["low"], bar["close"]):
+            continue
+        split = _val(row, "Stock Splits")
+        if split:
+            bar["split"] = split
+        bars.append(bar)
     return bars
 
 
 def cmd_grade_ledger(args: argparse.Namespace) -> int:
     as_of = _parse_date(args.date)
     ledger = SignalLedger()
-    count = ledger.grade_ledger(_fetch_yf_history_bars, as_of=as_of)
-    scorecard = ledger.get_30d_scorecard(as_of=as_of)
+    count = ledger.grade_all(_fetch_yf_history_bars, as_of=as_of)
+    scorecard = ledger.get_scorecard(as_of=as_of)
     prev_day = ledger.get_previous_day_accuracy(as_of=as_of)
     print(
         json.dumps(
             {
                 "graded_signals": count,
                 "previous_day_accuracy": prev_day,
-                "scorecard_30d": scorecard,
+                "scorecard": scorecard,
             },
             indent=2,
         )
@@ -76,21 +162,74 @@ def cmd_grade_ledger(args: argparse.Namespace) -> int:
     return 0
 
 
+def _stage_seconds_left() -> float:
+    """Seconds until the driver kills the ingest stage (EP_INGEST_STAGE_DEADLINE, a Unix time it sets from its own
+    stage timeout and the run deadline); INGEST_STAGE_LIMIT_SEC when ingest runs on its own."""
+    raw = os.environ.get("EP_INGEST_STAGE_DEADLINE")
+    try:
+        return float(raw) - _wall_time() if raw else float(INGEST_STAGE_LIMIT_SEC)
+    except ValueError:
+        return float(INGEST_STAGE_LIMIT_SEC)
+
+
+def _post_enrich_estimate(runs_path: Path | None = None) -> float:
+    """Seconds the work after enrichment needs: the slowest of the last 10 runs.jsonl lines that measured it (the
+    screen stage plus ingest's macro step, `pass2_post_seconds`), else POST_ENRICH_DEFAULT_SEC."""
+    path = runs_path or (DATA_DIR / "runs.jsonl")
+    seen: list[float] = []
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            screen = (r.get("stage_seconds") or {}).get("screen") if isinstance(r, dict) else None
+            if isinstance(screen, (int, float)):
+                seen.append(float(screen) + float(r.get("pass2_post_seconds") or 0.0))
+    except OSError:
+        pass
+    return max(seen[-10:]) if seen else POST_ENRICH_DEFAULT_SEC
+
+
 def cmd_ingest(args: argparse.Namespace) -> int:
+    stage_end = time.monotonic() + _stage_seconds_left()
     load_env()
+    # A lost .env must stop the run with one clear line, not a day of SEC 403s under a placeholder contact.
+    try:
+        require_sec_user_agent()
+    except MissingSecUserAgent as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     as_of = _parse_date(args.date)
     cfg = load_universe_config()
     sec_client = SecEdgarClient()
+    sec_client.cik_cache_path = DATA_DIR / "sec_ticker_map.json"  # saved copy, used when the SEC list download fails
     cache = MarketCacheStore()
 
+    # Cache retention (fork Part B bug 6): run dates older than cache_keep_days are deleted before today's ingest.
+    keep_days = int(_full_scan_setting("cache_keep_days", 45))
+    pruned = cache.prune(keep_days, today=as_of) if keep_days > 0 else 0
+
+    feeds: dict[str, Any] = {"cache_rows_pruned": pruned}
     finra_days = 5 if args.smoke else 20
-    finra_maps = fetch_recent_finra_regsho(as_of, lookback_trading_days=finra_days)
+    finra_maps = fetch_recent_finra_regsho(as_of, lookback_trading_days=finra_days, report=feeds)
+    # SEC fails-to-deliver (fork Part B bug 2): feeds ftd_spike, which the bucket 2 squeeze long requires
+    ftd_map = fetch_recent_sec_ftd(as_of, periods=1 if args.smoke else 2, report=feeds,
+                                   cache_dir=DATA_DIR / "sec_ftd")
+    ftd_dates = ftd_recent_dates(ftd_map, 5)
+    newest_ftd = _ftd_date(ftd_dates[0]) if ftd_dates else None
+    if newest_ftd is not None and (as_of - newest_ftd).days > FTD_MAX_AGE_DAYS:
+        feeds["ftd_status"] = f"fails-to-deliver data too old (ends {newest_ftd.isoformat()})"
+    else:
+        feeds["ftd_status"] = "ok" if ftd_dates else "no fails-to-deliver data loaded"
+    pass1_ftd = ftd_map if feeds["ftd_status"] == "ok" else None
 
     mode = "smoke" if args.smoke else ("custom" if args.tickers else "full_us_twopass")
     total_directory_size = 0
     universe_size = 0
     pass1_downloaded = 0
     pass2_selected: list[dict[str, Any]] = []
+    fundamental_prescreen_count = 0
 
     yf_session = _build_yf_session()
     if args.tickers or args.smoke:
@@ -133,32 +272,83 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         pass1_downloaded = len([s for s in all_symbols if s in snapshots])
 
         max_enrich = args.max_enrich if args.max_enrich and args.max_enrich > 0 else cfg.max_pass2_enrich
+        fund_slots = min(_full_scan_setting("fundamental_prescreen_slots", FUNDAMENTAL_PRESCREEN_SLOTS), max_enrich)
         equity_snaps = {s: snapshots[s] for s in all_symbols if s in snapshots}
-        pass2_selected = select_pass2_candidates(equity_snaps, finra_maps, cfg, max_enrich=max_enrich)
+        pass2_selected = select_pass2_candidates(equity_snaps, finra_maps, cfg, max_enrich=max_enrich - fund_slots,
+                                                 ftd=pass1_ftd, ftd_dates=ftd_dates)
+        # Fundamentals-first path: fast-growing companies with no price trigger (review item 15)
+        growth_by_cik = sec_client.fetch_revenue_growth_frames(as_of) if fund_slots > 0 else {}
+        growth_by_ticker = {sym: growth_by_cik[cik] for sym, cik in cik_map.items() if cik in growth_by_cik}
+        fund_selected = select_fundamental_prescreen(
+            equity_snaps, growth_by_ticker, cfg, slots=fund_slots,
+            exclude={item["ticker"] for item in pass2_selected},
+        )
+        # Unused fundamentals slots go back to the price-trigger path
+        if len(fund_selected) < fund_slots:
+            pass2_selected = select_pass2_candidates(
+                equity_snaps, finra_maps, cfg, max_enrich=max_enrich - len(fund_selected),
+                ftd=pass1_ftd, ftd_dates=ftd_dates)
+            chosen = {item["ticker"] for item in pass2_selected}
+            fund_selected = [f for f in fund_selected if f["ticker"] not in chosen]
+        fundamental_prescreen_count = len(fund_selected)
+        pass2_selected = sorted(pass2_selected + fund_selected, key=lambda x: x["pass1_score"], reverse=True)
         target_tickers = [item["ticker"] for item in pass2_selected]
         print(
-            f"[Pass 2] Enriching {len(target_tickers)} balanced Long/Short qualifiers "
-            f"(from {pass1_downloaded} OHLCV snapshots) via yfinance metadata, options chains & SEC EDGAR...",
+            f"[Pass 2] Enriching {len(target_tickers)} qualifiers ({fundamental_prescreen_count} from the "
+            f"fundamentals-first path) from {pass1_downloaded} OHLCV snapshots via yfinance metadata, options chains, "
+            f"Finnhub & SEC EDGAR...",
             file=sys.stderr,
         )
-        consecutive_info_misses = 0
-        for sym in target_tickers:
-            if consecutive_info_misses >= 5:
-                # Yahoo .info is rate-limited; SEC XBRL shares_outstanding will backfill market_cap & EV
-                break
-            enrich_snapshot_metadata(snapshots[sym], yf_session=yf_session)
-            if snapshots[sym].market_cap is None:
-                consecutive_info_misses += 1
-            else:
-                consecutive_info_misses = 0
 
+    # One loop per ticker, highest Pass-1 score first, under a time budget: a slow day drops the lowest-ranked
+    # tickers whole instead of running the ingest stage into its timeout (run_daily.py INGEST_TIMEOUT, 35 min).
+    budget_sec = float(getattr(args, "pass2_budget_sec", 0) or _full_scan_setting("pass2_time_budget_sec", PASS2_TIME_BUDGET_SEC))
+    pass2_started = time.monotonic()
+    calendar = fetch_finnhub_calendar_bulk(as_of)
+    full_mode = not (args.tickers or args.smoke)
+    consecutive_info_misses = 0
+    yahoo_ok = True
+    cut_by_budget = 0
+    floor_shortfall = 0
     ingested = 0
     options_loaded = 0
     skip_options = bool(getattr(args, "skip_options", False))
-    for sym in target_tickers:
+    post_need = _post_enrich_estimate()
+    loop_started = time.monotonic()
+    worked = 0
+    sec_ok = sec_failed = 0
+    for pos, sym in enumerate(target_tickers):
         snap = snapshots.get(sym)
         if snap is None:
             continue
+        # The time budget never cuts below PASS2_MIN_ENRICH tickers (the enrich count before 2026-12-03); time past the
+        # budget for that floor comes out of ingest's own stage limit. The only stop below the floor: enriching this
+        # name (the running mean so far) plus the work after enrichment would pass that limit, and the stage would
+        # be killed with no brief at all. What was enriched is kept; a shortfall goes on the run line.
+        now = time.monotonic()
+        elapsed = now - pass2_started
+        per_name = (now - loop_started) / worked if worked else PASS2_TICKER_PRIOR_SEC
+        if now + per_name + post_need > stage_end:
+            floor_shortfall = max(min(PASS2_MIN_ENRICH, len(target_tickers)) - pos, 0)
+            cut_by_budget = len(target_tickers) - pos
+            print(f"[Pass 2] the next name would run ingest past its stage limit at {elapsed:.0f}s: stopped with "
+                  f"{cut_by_budget} not enriched ({floor_shortfall} short of the {PASS2_MIN_ENRICH}-ticker floor)",
+                  file=sys.stderr)
+            break
+        worked += 1
+        if pos >= PASS2_MIN_ENRICH and elapsed > budget_sec:
+            cut_by_budget = len(target_tickers) - pos
+            print(f"[Pass 2] time budget {budget_sec:.0f}s used: {cut_by_budget} lowest-ranked tickers not enriched",
+                  file=sys.stderr)
+            break
+        if full_mode and yahoo_ok:
+            enrich_snapshot_metadata(snap, yf_session=yf_session)
+            if snap.market_cap is None:
+                consecutive_info_misses += 1
+                # Yahoo .info is rate-limited: stop calling it; SEC XBRL backfills market cap and EV, Finnhub dates
+                yahoo_ok = consecutive_info_misses < 5
+            else:
+                consecutive_info_misses = 0
         public_float_usd = (snap.float_shares * snap.close) if (snap.float_shares and snap.close) else None
         sec_profile = sec_client.fetch_ticker_sec_profile(
             ticker=sym,
@@ -167,8 +357,15 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             ref_price=snap.close,
             public_float_usd=public_float_usd,
             dilution_lookback_days=cfg.dilution_lookback_days,
-            max_form4_xmls=3 if args.smoke else 6,
+            max_form4_xmls=3 if args.smoke else FORM4_PARSE_CAP,
         )
+        status = str(sec_profile.get("sec_status") or "")
+        if status == "ok":
+            sec_ok += 1
+        elif status != "no SEC CIK for this ticker":  # a ticker with no SEC filer is not an SEC failure
+            sec_failed += 1
+        # 8-K 2.02 / 8.01 have no sign of their own: sign them by the stock's move after the filing (fork Part B bug 3)
+        sign_events_by_reaction(sec_profile.get("eight_k_events") or [], snap.recent_ohlc)
         # Backfill market_cap / enterprise_value from SEC XBRL if Yahoo .info was rate-limited
         sec_fund = sec_profile.get("fundamentals", {})
         if snap.market_cap is None and sec_fund.get("derived_market_cap"):
@@ -176,11 +373,25 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         if snap.enterprise_value is None and sec_fund.get("derived_enterprise_value"):
             snap.enterprise_value = float(sec_fund["derived_enterprise_value"])
         if snap.float_shares is None and sec_fund.get("shares_outstanding"):
+            # Shares outstanding overstates the float (insider and locked-up shares): marked so the squeeze and
+            # baby-shelf readings can say the float is an estimate.
             snap.float_shares = float(sec_fund["shares_outstanding"])
-        short_summary = summarize_short_trends(finra_maps, sym, float_shares=snap.float_shares)
-        earnings_sig = fetch_finnhub_earnings_signal(sym, as_of)
+            snap.float_estimated = True
+        short_summary = summarize_short_trends(finra_maps, sym, ftd_records=ftd_map.get(sym),
+                                               float_shares=snap.float_shares, ftd_dates=ftd_dates, as_of=as_of)
+        earnings_sig = merge_yahoo_earnings_date(
+            fetch_finnhub_earnings_signal(sym, as_of, calendar=calendar), snap.days_to_earnings, as_of)
+        if yahoo_ok:
+            earnings_sig.update(fetch_eps_revision(sym, session=yf_session))
+        else:
+            earnings_sig["eps_revision_detail"] = "unknown: Yahoo was rate-limiting this run, so it was not asked"
+        reaction = earnings_reaction(snap.recent_ohlc, earnings_sig.get("last_earnings_date"),
+                                     earnings_sig.get("last_earnings_hour"), earnings_sig.get("last_eps_surprise_pct"))
+        snap.failed_earnings_reaction = bool(snap.failed_earnings_reaction or reaction.pop("failed_earnings_reaction"))
+        earnings_sig.update(reaction)
+        earnings_sig["failed_earnings_reaction"] = snap.failed_earnings_reaction
         options_sig = (
-            OptionsFlowSummary().to_dict()
+            OptionsFlowSummary(source="skipped").to_dict()
             if skip_options
             else fetch_options_flow(sym, snap.close, as_of, yf_session=yf_session, max_expirations=2)
         )
@@ -196,10 +407,14 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             "earnings": earnings_sig,
             "options_flow": options_sig,
         }
+        pre = next((item for item in pass2_selected if item["ticker"] == sym), None)
+        if pre is not None:
+            record["pass1"] = pre
         cache.upsert_record(as_of.isoformat(), sym, record)
         ingested += 1
 
-    # Persist benchmark macro snapshot
+    # Persist benchmark macro snapshot (timed: part of the work after enrichment, see _post_enrich_estimate)
+    post_started = time.monotonic()
     iwm_snap = snapshots.get("IWM")
     macro = fetch_macro_context(
         as_of=as_of,
@@ -207,6 +422,13 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         iwm_sma50=iwm_snap.sma50 if iwm_snap else None,
     )
     cache.upsert_record(as_of.isoformat(), "__MACRO__", macro.to_dict())
+
+    feeds.update({
+        "sec_profiles_ok": sec_ok,
+        "sec_profiles_failed": sec_failed,
+        "sec_blocked": bool(getattr(sec_client, "_blocked", False)),
+        "sec_ticker_list": getattr(sec_client, "cik_map_source", None),
+    })
 
     print(
         json.dumps(
@@ -218,8 +440,16 @@ def cmd_ingest(args: argparse.Namespace) -> int:
                 "pass1_ohlcv_loaded": pass1_downloaded,
                 "pass2_long_qualifiers": sum(1 for x in pass2_selected if x["side"] == "LONG"),
                 "pass2_short_qualifiers": sum(1 for x in pass2_selected if x["side"] == "SHORT"),
+                "pass2_fundamentals_first": fundamental_prescreen_count,
+                "pass2_cut_by_time_budget": cut_by_budget,
+                "pass2_floor_shortfall": floor_shortfall,
+                "pass2_seconds": round(post_started - pass2_started, 1),
+                "pass2_post_seconds": round(time.monotonic() - post_started, 1),
+                "finnhub_calendar": "bulk" if calendar else ("off: no key" if calendar is None else "bulk empty"),
                 "ingested_tickers": ingested,
+                "iwm_as_of": iwm_snap.as_of if iwm_snap else None,
                 "options_flow_loaded": options_loaded,
+                "feeds": feeds,
                 "macro": macro.to_dict(),
             },
             indent=2,
@@ -294,16 +524,27 @@ def _render_card_lines(c: dict[str, Any], b_idx: int) -> list[str]:
         pc_str = f"{opt['put_call_volume_ratio']:.2f}" if opt.get("put_call_volume_ratio") is not None else "N/A"
         iv_str = f"{opt['atm_iv'] * 100:.1f}%" if opt.get("atm_iv") is not None else "N/A"
         spr_str = f"{opt['avg_atm_spread_pct'] * 100:.1f}%" if opt.get("avg_atm_spread_pct") is not None else "N/A"
-        liq_str = "Liquid" if opt.get("options_liquid") else "Thin/Wide"
+        if opt.get("options_liquid"):
+            liq_str = "Liquid"
+        elif opt.get("avg_atm_spread_pct") is None and opt.get("quotes_available") is False:
+            liq_str = "No live quotes"
+        else:
+            liq_str = "Thin/Wide"
         lines.append(
-            f"- **Options Flow & Chain**: Bias `{opt.get('flow_bias', 'NEUTRAL')}` | "
-            f"P/C Vol `{pc_str}` | Call Vol `{opt.get('total_call_volume', 0):,}` / Put Vol `{opt.get('total_put_volume', 0):,}` | "
-            f"ATM IV `{iv_str}` | ATM Spread `{spr_str}` ({liq_str})"
+            f"- **Options Flow & Chain**: Bias {opt.get('flow_bias', 'NEUTRAL')} | "
+            f"P/C Vol {pc_str} | Call Vol {opt.get('total_call_volume', 0):,} / Put Vol {opt.get('total_put_volume', 0):,} | "
+            f"ATM IV {iv_str} | ATM Spread {spr_str} ({liq_str})"
         )
+    elif opt:
+        lines.append(f"- **Options Flow & Chain**: {options_unavailable_text(opt)}")
     pb = c.get("options_playbook") or {}
     if pb.get("steps"):
-        side_word = "Call" if direction == "LONG" else "Put"
-        lines.append(f"- **How to Lay This Trade ({side_word} Options — Research Blueprint)**: {pb.get('recommended_vehicle', '')}")
+        if pb.get("available", True):
+            side_word = "Call" if direction == "LONG" else "Put"
+            title = f"How to Lay This Trade ({side_word} Options — Research Blueprint)"
+        else:
+            title = "How to Lay This Trade (Stock Shares)"
+        lines.append(f"- **{title}**: {pb.get('recommended_vehicle', '')}")
         for step in pb["steps"]:
             lines.append(f"  - {step}")
     if c.get("warnings"):
@@ -354,12 +595,13 @@ def _render_sample_report(candidates_payload: dict[str, Any]) -> str:
     if prev_items:
         lines.append(
             f"- **Prior Run Date**: {prev_acc.get('previous_run_date')} | "
-            f"**Hit Rate**: {prev_acc.get('hit_rate_pct')}% | "
-            f"**Profit Factor**: {prev_acc.get('profit_factor')} | "
-            f"**Avg Signed Return**: {prev_acc.get('avg_signed_return_pct')}%"
+            f"**Beat IWM**: {prev_acc.get('beat_rate_pct')}% | "
+            f"**Mean excess after costs**: {prev_acc.get('mean_excess_pct')}% | "
+            f"**Next-day hit rate**: {prev_acc.get('hit_rate_pct')}% | "
+            f"**Profit factor**: {prev_acc.get('profit_factor')}"
         )
         lines.append("")
-        lines.append("| Ticker | Side | Bucket | Entry Ref | Next Close | Signed Return | Verdict | Status |")
+        lines.append("| Ticker | Side | Bucket | Entry Ref | Latest Close | Return since ref | Verdict | Status |")
         lines.append("| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
         for it in prev_items:
             lp = f"${it['latest_price']:.2f}" if it["latest_price"] is not None else "Pending"
@@ -371,10 +613,14 @@ def _render_sample_report(candidates_payload: dict[str, Any]) -> str:
     else:
         lines.append(f"_{prev_acc.get('plain_english_summary', 'No prior-day recommendations recorded yet.')}_")
         lines.append("")
+    for c in prev_acc.get("closed_since_last_brief", []):
+        lines.append(f"- {_closed_phrase(c)} (closed {c['closed_on']})")
+    if prev_acc.get("closed_since_last_brief"):
+        lines.append("")
 
     lines.extend(
         [
-            "## Regime & 30-Day Scorecard",
+            "## Regime & Scorecard",
             f"- **Macro Regime**: VIX={macro.get('vix', 'N/A')} | IWM < SMA50={macro.get('iwm_below_sma50', False)} | Choppy={choppy}",
             f"- **Universe Screened**: {candidates_payload['stats']['total_loaded']} loaded, {candidates_payload['stats']['passed_universe']} passed liquidity/blocklist gates.",
             "",
@@ -444,7 +690,7 @@ def cmd_screen(args: argparse.Namespace) -> int:
         "run_date": run_date,
         "macro": macro,
         "previous_day_accuracy": ledger.get_previous_day_accuracy(as_of),
-        "scorecard_30d": ledger.get_30d_scorecard(as_of),
+        "scorecard": ledger.get_scorecard(as_of, cfg=cfg),
         "stats": {
             "total_loaded": len(records),
             "passed_universe": passed_count,
@@ -497,10 +743,20 @@ def cmd_record_ledger(args: argparse.Namespace) -> int:
         print(json.dumps({"recorded": 0, "errors": res.errors}, indent=2), file=sys.stderr)
         return 1
     ledger = SignalLedger()
+    cfg = load_universe_config()
+    # The driver passes the hash it computed (it alone knows the analyst call settings); the bare hash otherwise
+    setup_hash = getattr(args, "setup_hash", None) or compute_setup_hash(cfg.llm_model)
+    model_id = args.model_id or cfg.llm_model  # the exact ID the critic call reported; the alias otherwise
     ids = []
     for sig in res.parsed_signals:
         sig["run_date"] = run_date
-        ids.append(ledger.record_signal(sig))
+        sig["setup_hash"] = setup_hash
+        sig["model_id"] = model_id
+        sig_id = ledger.record_signal(sig, cfg=cfg)  # 0 = already recorded for this day (unique index)
+        if sig_id:
+            ids.append(sig_id)
+    if ids:
+        record_setup_if_new(DATA_DIR, setup_hash, model_id, run_date)
     print(json.dumps({"recorded": len(ids), "signal_ids": ids}, indent=2))
     return 0
 
@@ -515,16 +771,182 @@ def cmd_render_html(args: argparse.Namespace) -> int:
     rep_path = Path(args.report)
     cand_path = Path(args.candidates) if args.candidates else None
     out_dir = Path(args.output_dir) if args.output_dir else rep_path.parent
-    dated_html, index_html = write_report_dashboard(rep_path, cand_path, output_dir=out_dir)
+    dated_html, index_html = write_report_dashboard(
+        rep_path, cand_path, output_dir=out_dir,
+        ctx=None if getattr(args, "no_status", False) else _page_ctx(rep_path.stem, list(getattr(args, "banner", []) or [])),
+    )
     print(json.dumps({"html_path": str(dated_html), "index_html_path": str(index_html)}, indent=2))
     return 0
+
+
+# ---- commands that expose the colleague fork's runner-only features to the Antigravity workflow ----------------
+# The fork runs these steps inside its Claude Code driver (run_daily.py). Here workflows/daily_scan.py calls them
+# through the CLI, so each one is a small, deterministic, research-only command.
+
+RUNS_PATH_NAME = "runs.jsonl"
+
+
+def cmd_enrich(args: argparse.Namespace) -> int:
+    """Industry funds, small-cap sector fund and peer valuation on every candidate (src/enrich.py)."""
+    from src.enrich import enrich_candidates, needs_enrichment
+
+    path = Path(args.candidates)
+    if args.only_if_missing and not needs_enrichment(path):
+        print(json.dumps({"enriched": False, "reason": "already enriched"}))
+        return 0
+    deadline = time.monotonic() + float(args.budget_sec) if args.budget_sec else None
+    enrich_candidates(path, give_up=(lambda: time.monotonic() > deadline) if deadline else None)
+    print(json.dumps({"enriched": True, "candidates": str(path)}))
+    return 0
+
+
+def cmd_record_shadow(args: argparse.Namespace) -> int:
+    """Write every screen candidate to the shadow tables (the screen-alone baseline the critic is judged against)."""
+    payload = json.loads(Path(args.candidates).read_text(encoding="utf-8"))
+    cfg = load_universe_config()
+    run_date = _parse_date(args.date).isoformat()
+    added = SignalLedger().record_shadow_candidates(
+        payload, run_date, setup_hash=compute_setup_hash(cfg.llm_model), model_id=cfg.llm_model)
+    print(json.dumps({"shadow_rows_added": added}))
+    return 0
+
+
+def cmd_repair_report(args: argparse.Namespace) -> int:
+    """Code pass over the critic's brief before validation: rewrite level lines from the screen JSON, flag figures that
+    match nothing, cut only a failing card, and add the extra sections the workflow hands in."""
+    from src.validate import REJECTED_HEADING, insert_section, repair_report
+
+    rep = Path(args.report)
+    payload = json.loads(Path(args.candidates).read_text(encoding="utf-8"))
+    text, notes = repair_report(rep.read_text(encoding="utf-8"), payload, load_universe_config())
+    extra = [ln.strip() for ln in (args.rejected or []) if ln and ln.strip()]
+    extra = [ln if ln.startswith("- ") else f"- {ln}" for ln in extra if ln.split(" ")[0].lstrip("- ") not in text]
+    if extra:
+        lines = "".join(ln + "\n" for ln in extra)
+        text = (text.replace(REJECTED_HEADING + "\n", REJECTED_HEADING + "\n" + lines, 1) if REJECTED_HEADING in text
+                else insert_section(text, REJECTED_HEADING, lines))
+    if args.open_picks_file and Path(args.open_picks_file).exists() and "## Open Picks Check" not in text:
+        check = Path(args.open_picks_file).read_text(encoding="utf-8").strip()
+        if check:
+            text = insert_section(text, "## Open Picks Check", check)
+    rep.write_text(text, encoding="utf-8")
+    print(json.dumps(notes, indent=2, default=str))
+    return 0
+
+
+def cmd_open_picks(args: argparse.Namespace) -> int:
+    """Open recorded picks made before --date, longest-unchecked first (for the daily open-picks news check)."""
+    picks = SignalLedger().open_picks(_parse_date(args.date).isoformat(), args.limit)
+    print(json.dumps({"run_date": _parse_date(args.date).isoformat(), "open_picks": picks}, indent=2, default=str))
+    return 0
+
+
+def cmd_mark_picks_checked(args: argparse.Namespace) -> int:
+    ids = [int(x) for x in str(args.ids).split(",") if x.strip()]
+    if ids:
+        SignalLedger().mark_picks_checked(ids, _parse_date(args.date).isoformat())
+    print(json.dumps({"marked": len(ids)}))
+    return 0
+
+
+def cmd_mark_closes_reported(args: argparse.Namespace) -> int:
+    """After a brief is published: mark the closes it carried so the next brief does not repeat them as news."""
+    payload = json.loads(Path(args.candidates).read_text(encoding="utf-8"))
+    acc = payload.get("previous_day_accuracy") or {}
+    closed = list(acc.get("closed_since_last_brief", [])) + [
+        it for it in acc.get("items", []) if str(it.get("verdict") or "PENDING").upper() != "PENDING"]
+    ids = [int(c["signal_id"]) for c in closed if c.get("signal_id") is not None]
+    if ids:
+        SignalLedger().mark_closes_reported(ids, _parse_date(args.date).isoformat())
+    print(json.dumps({"marked": len(ids)}))
+    return 0
+
+
+def _runs_path() -> Path:
+    return DATA_DIR / RUNS_PATH_NAME
+
+
+def cmd_log_run(args: argparse.Namespace) -> int:
+    """Write (or replace) this run date's line in data/runs.jsonl, which the self-check and the page status read."""
+    from src import selfcheck
+
+    cfg = load_universe_config()
+    run_date = _parse_date(args.date).isoformat()
+    line: dict[str, Any] = {
+        "run_date": run_date, "outcome": args.outcome, "kind": "scheduled", "runner": "antigravity-workflow",
+        "finished": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "universe": args.universe, "with_bars": args.with_bars, "candidates": args.candidates_count,
+        "cards": args.cards, "calls": args.calls, "cost_usd": 0.0, "grade_ok": not args.grade_failed,
+        "setup_hash": compute_setup_hash(cfg.llm_model), "model_id": args.model_id or cfg.llm_model,
+    }
+    if args.critic_skipped:
+        line["critic_skipped"] = True
+    if args.note:
+        line["note"] = args.note
+    if args.failed_step:
+        line["failed_step"] = args.failed_step
+    path = _runs_path()
+    kept = [r for r in selfcheck.read_jsonl(path)
+            if not (r.get("run_date") == run_date and r.get("runner") == "antigravity-workflow")]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in kept + [line]), encoding="utf-8")
+    print(json.dumps(line))
+    return 0
+
+
+def cmd_selfcheck(args: argparse.Namespace) -> int:
+    """Read-only check of the run record, freshness, funnel and grading; exit 1 when any check fails."""
+    from zoneinfo import ZoneInfo
+
+    from src import selfcheck
+
+    cfg = load_universe_config()
+    now_et = dt.datetime.now(ZoneInfo("America/New_York"))
+    checks = selfcheck.evaluate(now_et, selfcheck.read_jsonl(_runs_path()), [], cfg, ledger=SignalLedger(),
+                                include=(1, 2, 3, 6, 7, 8))
+    for c in checks:
+        print(c.line())
+    return 1 if any(c.status == "FAIL" for c in checks) else 0
+
+
+def _page_ctx(run_date: str, banners: list[str]) -> dict[str, Any] | None:
+    """The page context the fork's driver builds (self-check failures, current-setup scorecard, status line and the
+    last 10 weekdays), from data/runs.jsonl. None when there is no run record yet."""
+    from zoneinfo import ZoneInfo
+
+    from src import selfcheck
+
+    runs = selfcheck.read_jsonl(_runs_path())
+    if not runs and not banners:
+        return None
+    cfg = load_universe_config()
+    ledger = SignalLedger()
+    now_et = dt.datetime.now(ZoneInfo("America/New_York"))
+    checks = selfcheck.evaluate(now_et, runs, [], cfg, ledger=ledger, include=(1, 2, 3, 6, 7, 8)) if runs else []
+    line = next((r for r in reversed(runs) if r.get("run_date") == run_date), None) or {}
+    setup_hash = line.get("setup_hash") or compute_setup_hash(cfg.llm_model)
+    try:
+        scorecard = ledger.get_scorecard(dt.date.fromisoformat(run_date), cfg=cfg, setup_hash=setup_hash,
+                                         model_id=line.get("model_id") or cfg.llm_model)
+    except Exception:  # a broken scorecard must not stop the page
+        scorecard = None
+    wb = line.get("with_bars")
+    status_line = (f"{f'{wb:,}' if isinstance(wb, int) else 'n/a'} stocks priced -> {line.get('candidates', 'n/a')} "
+                   f"passed the screen -> {line.get('cards', 'n/a')} written up · setup {setup_hash} · "
+                   f"{line.get('model_id') or cfg.llm_model}")
+    return {
+        "banners": banners, "only_banner": False, "scorecard": scorecard,
+        "checks": [c.text for c in checks if c.status == "FAIL"],
+        "status": {"line": status_line, "days": selfcheck.weekday_words(runs, selfcheck.expected_day(now_et), 10)},
+        "run_date": run_date,
+    }
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="equity-pulse", description="Daily Long/Short US Equity Research CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_grade = sub.add_parser("grade-ledger", help="Grade open/historical signals and output 30d scorecard")
+    p_grade = sub.add_parser("grade-ledger", help="Grade open/historical signals and output the scorecard")
     p_grade.add_argument("--date", default=None, help="As-of date YYYY-MM-DD (default: today)")
     p_grade.set_defaults(func=cmd_grade_ledger)
 
@@ -535,6 +957,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ingest.add_argument("--max-universe", type=int, default=0, help="Optional cap on Pass-1 universe size (0 = all US equities)")
     p_ingest.add_argument("--max-enrich", type=int, default=0, help="Optional cap on Pass-2 SEC enrichment count (default: universe.yaml)")
     p_ingest.add_argument("--skip-options", action="store_true", help="Skip yfinance options-chain ingestion")
+    p_ingest.add_argument("--pass2-budget-sec", type=float, default=0,
+                          help="Seconds for per-ticker enrichment before the lowest-ranked are dropped (default: universe.yaml)")
     p_ingest.set_defaults(func=cmd_ingest)
 
     p_screen = sub.add_parser("screen", help="Run Stage 1 deterministic 3-bucket screener")
@@ -551,6 +975,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--report", required=True, help="Path to reports/YYYY-MM-DD.md")
     p_rec.add_argument("--candidates", required=True, help="Path to data/candidates_YYYY-MM-DD.json")
     p_rec.add_argument("--date", default=None, help="Run date YYYY-MM-DD (default: today)")
+    p_rec.add_argument("--model-id", default=None, help="Exact model ID the critic call reported (default: the alias)")
+    p_rec.add_argument("--setup-hash", default=None, help="Setup hash the driver computed (default: computed here)")
     p_rec.set_defaults(func=cmd_record_ledger)
 
     p_not = sub.add_parser("notify", help="Format and dispatch mobile push digest")
@@ -563,6 +989,61 @@ def build_parser() -> argparse.ArgumentParser:
     p_html.add_argument("--candidates", default=None, help="Optional path to data/candidates_YYYY-MM-DD.json")
     p_html.add_argument("--output-dir", default=None, help="Output directory (default: same folder as report)")
     p_html.set_defaults(func=cmd_render_html)
+    p_html.add_argument("--banner", action="append", default=[], help="Banner sentence shown at the top (repeatable)")
+    p_html.add_argument("--no-status", action="store_true", help="Skip the self-check strip and status line")
+
+    p_enr = sub.add_parser("enrich", help="Add industry/small-cap fund comparison and peer valuation to candidates")
+    p_enr.add_argument("--candidates", required=True, help="Path to data/candidates_YYYY-MM-DD.json")
+    p_enr.add_argument("--only-if-missing", action="store_true", help="Skip when the file is already enriched")
+    p_enr.add_argument("--budget-sec", type=float, default=0, help="Stop enriching after this many seconds (0 = no limit)")
+    p_enr.set_defaults(func=cmd_enrich)
+
+    p_sh = sub.add_parser("record-shadow", help="Record every screen candidate as a screen-alone baseline row")
+    p_sh.add_argument("--candidates", required=True)
+    p_sh.add_argument("--date", default=None)
+    p_sh.set_defaults(func=cmd_record_shadow)
+
+    p_rep = sub.add_parser("repair-report", help="Rewrite level lines from data, flag unmatched figures, cut failing cards")
+    p_rep.add_argument("--report", required=True)
+    p_rep.add_argument("--candidates", required=True)
+    p_rep.add_argument("--rejected", action="append", default=[],
+                       help="Extra line for Rejected / Filtered Candidates (repeatable; skipped if its ticker is already in the report)")
+    p_rep.add_argument("--open-picks-file", default=None, help="Markdown file with the open-picks news check")
+    p_rep.set_defaults(func=cmd_repair_report)
+
+    p_op = sub.add_parser("open-picks", help="List open recorded picks for the daily news check (JSON)")
+    p_op.add_argument("--date", default=None)
+    p_op.add_argument("--limit", type=int, default=30)
+    p_op.set_defaults(func=cmd_open_picks)
+
+    p_mpc = sub.add_parser("mark-picks-checked", help="Record that open picks were news-checked")
+    p_mpc.add_argument("--ids", required=True, help="Comma-separated signal ids")
+    p_mpc.add_argument("--date", default=None)
+    p_mpc.set_defaults(func=cmd_mark_picks_checked)
+
+    p_mcr = sub.add_parser("mark-closes-reported", help="Mark the closes a published brief carried")
+    p_mcr.add_argument("--candidates", required=True)
+    p_mcr.add_argument("--date", default=None)
+    p_mcr.set_defaults(func=cmd_mark_closes_reported)
+
+    p_log = sub.add_parser("log-run", help="Write this run's line in data/runs.jsonl")
+    p_log.add_argument("--date", default=None)
+    p_log.add_argument("--outcome", required=True,
+                       choices=["brief", "screen_empty", "all_rejected", "outage", "error", "failed_checks", "market_closed"])
+    p_log.add_argument("--universe", type=int, default=None)
+    p_log.add_argument("--with-bars", type=int, default=None)
+    p_log.add_argument("--candidates-count", type=int, default=0)
+    p_log.add_argument("--cards", type=int, default=0)
+    p_log.add_argument("--calls", type=int, default=0)
+    p_log.add_argument("--model-id", default=None)
+    p_log.add_argument("--critic-skipped", action="store_true")
+    p_log.add_argument("--grade-failed", action="store_true")
+    p_log.add_argument("--failed-step", default=None)
+    p_log.add_argument("--note", default=None)
+    p_log.set_defaults(func=cmd_log_run)
+
+    p_chk = sub.add_parser("selfcheck", help="Read-only pipeline self-check (exit 1 on any FAIL)")
+    p_chk.set_defaults(func=cmd_selfcheck)
 
     return parser
 

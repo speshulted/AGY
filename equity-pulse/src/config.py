@@ -18,8 +18,8 @@ except ImportError:  # pragma: no cover - optional fallback if dotenv absent
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = PROJECT_ROOT / "config" / "universe.yaml"
-DATA_DIR = PROJECT_ROOT / "data"
-REPORTS_DIR = PROJECT_ROOT / "reports"
+DATA_DIR = Path(os.environ["EP_DATA_DIR"]) if os.environ.get("EP_DATA_DIR") else PROJECT_ROOT / "data"
+REPORTS_DIR = Path(os.environ["EP_REPORTS_DIR"]) if os.environ.get("EP_REPORTS_DIR") else PROJECT_ROOT / "reports"
 CACHE_DB_PATH = DATA_DIR / "market_cache.db"
 LEDGER_DB_PATH = DATA_DIR / "signal_ledger.db"
 
@@ -49,6 +49,24 @@ class UniverseConfig:
     ohlcv_chunk_size: int = 150
     max_pass2_enrich: int = 120
     smoke_tickers: list[str] = field(default_factory=list)
+    # grading (step 5)
+    grading_cost_per_side: float = 0.006  # unknown dollar volume pays the costliest tier
+    # (min average daily dollar volume, cost per side); see universe.yaml grading.cost_tiers
+    grading_cost_tiers: tuple[tuple[float, float], ...] = (
+        (100_000_000.0, 0.001), (20_000_000.0, 0.002), (5_000_000.0, 0.0035), (0.0, 0.006))
+    grading_horizon_days: dict[int, int] = field(default_factory=lambda: {1: 5, 2: 40, 3: 120})
+    grading_benchmark: str = "IWM"
+    grading_no_bar_days: int = 5
+    grading_restate_max: float = 0.20
+    # judging rule (step 6)
+    judging_min_closed: int = 20
+    judging_min_entry_dates: int = 10
+    # LLM caps and model alias (step 7); the llm block is left out of the setup hash
+    llm_model: str = "opus"
+    llm_daily_cost_cap_usd: float = 25.00
+    llm_daily_call_cap: int = 60
+    # self-check (step 10)
+    selfcheck_dry_runs: int = 5
 
 
 def load_env(project_root: Path = PROJECT_ROOT) -> None:
@@ -67,11 +85,20 @@ def load_universe_config(config_path: Path = CONFIG_PATH) -> UniverseConfig:
     val = raw.get("validation", {})
     dual = raw.get("dual_strategy", {})
     fscan = raw.get("full_scan", {})
+    grading = raw.get("grading", {})
+    judging = raw.get("judging", {})
+    llm = raw.get("llm", {})
+    selfcheck = raw.get("selfcheck", {})
+    horizon_raw = grading.get("horizon_days", {1: 5, 2: 40, 3: 120})
+    tiers_raw = grading.get("cost_tiers")
+    cost_tiers = (
+        tuple((float(t[0]), float(t[1])) for t in tiers_raw) if tiers_raw else UniverseConfig.grading_cost_tiers
+    )
 
     return UniverseConfig(
         allowed_exchanges={str(x).upper() for x in raw.get("allowed_exchanges", ["NYSE", "NASDAQ", "NYSE AMERICAN"])},
         excluded_quote_types={str(x).upper() for x in raw.get("excluded_quote_types", ["ETF", "MUTUALFUND", "INDEX"])},
-        do_not_trade={str(x).upper() for x in raw.get("do_not_trade", ["GOOG", "GOOGL"])},
+        do_not_trade={str(x).upper() for x in raw.get("do_not_trade", [])},
         min_market_cap=float(liq.get("min_market_cap", 50_000_000)),
         min_avg_dollar_vol_20d=float(liq.get("min_avg_dollar_vol_20d", 1_000_000)),
         min_price=float(liq.get("min_price", 2.0)),
@@ -96,11 +123,54 @@ def load_universe_config(config_path: Path = CONFIG_PATH) -> UniverseConfig:
         ohlcv_chunk_size=int(fscan.get("ohlcv_chunk_size", 150)),
         max_pass2_enrich=int(fscan.get("max_pass2_enrich", 120)),
         smoke_tickers=[str(t).upper() for t in raw.get("smoke_tickers", [])],
+        grading_cost_per_side=float(grading.get("cost_per_side", 0.006)),
+        grading_cost_tiers=cost_tiers,
+        grading_horizon_days={int(k): int(v) for k, v in horizon_raw.items()},
+        grading_benchmark=str(grading.get("benchmark", "IWM")).upper(),
+        grading_no_bar_days=int(grading.get("no_bar_days", 5)),
+        grading_restate_max=float(grading.get("restate_max", 0.20)),
+        judging_min_closed=int(judging.get("min_closed", 20)),
+        judging_min_entry_dates=int(judging.get("min_entry_dates", 10)),
+        llm_model=str(llm.get("model", "opus")),
+        # EP_LLM_COST_CAP_USD / EP_LLM_CALL_CAP: test overrides, so the cap mechanics are tested at small values
+        llm_daily_cost_cap_usd=float(os.environ.get("EP_LLM_COST_CAP_USD") or llm.get("daily_cost_cap_usd", 25.00)),
+        llm_daily_call_cap=int(os.environ.get("EP_LLM_CALL_CAP") or llm.get("daily_call_cap", 60)),
+        selfcheck_dry_runs=int(selfcheck.get("dry_runs", 5)),
     )
 
 
-def get_sec_user_agent() -> str:
-    """Return SEC_USER_AGENT from environment with a clear fallback."""
+FALLBACK_SEC_USER_AGENT = "EquityPulseResearch/0.1 (contact@example.com)"
+
+
+def get_sec_user_agent(warn: bool = True) -> str:
+    """Return SEC_USER_AGENT from the environment. The placeholder fallback is loud (fork Part B bug 4): the SEC
+    asks for a real contact and may block a placeholder, so a missing .env must never pass silently."""
     load_env()
     ua = os.getenv("SEC_USER_AGENT", "").strip()
-    return ua or "EquityPulseResearch/0.1 (contact@example.com)"
+    if ua:
+        return ua
+    if warn:
+        import sys
+
+        print("warning: SEC_USER_AGENT is not set (.env missing?); using the placeholder "
+              "'EquityPulseResearch/0.1 (contact@example.com)'. Set SEC_USER_AGENT='Name email@domain' in .env.",
+              file=sys.stderr)
+    return FALLBACK_SEC_USER_AGENT
+
+
+class MissingSecUserAgent(RuntimeError):
+    """SEC_USER_AGENT is empty or still the placeholder; the SEC blocks requests without a real contact."""
+
+
+MISSING_SEC_USER_AGENT_MSG = ("SEC_USER_AGENT is not set: add a real contact address to .env, for example "
+                              "SEC_USER_AGENT='Your Name you@example.org' (SEC blocks requests without one)")
+
+
+def require_sec_user_agent() -> str:
+    """The real SEC contact, or MissingSecUserAgent. Ingest calls this first, so a lost .env stops the run with one
+    clear line instead of a day of 403s under the placeholder."""
+    load_env()
+    ua = os.getenv("SEC_USER_AGENT", "").strip()
+    if not ua or "example.com" in ua.lower():
+        raise MissingSecUserAgent(MISSING_SEC_USER_AGENT_MSG)
+    return ua

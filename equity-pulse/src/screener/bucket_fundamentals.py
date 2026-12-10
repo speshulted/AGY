@@ -6,27 +6,14 @@ from typing import Any
 
 from src.config import UniverseConfig
 from src.ingest.options_flow import build_options_playbook
+from src.screener.context import candidate_context
+from src.screener.levels import build_levels
 
 
-def _build_fundamental_levels(direction: str, close: float, min_rr: float = 2.0) -> dict[str, float]:
-    risk = close * 0.12
-    reward = risk * max(min_rr, 2.5)
-    if direction == "LONG":
-        stop = round(max(0.01, close - risk), 2)
-        target = round(close + reward, 2)
-        rr = round((target - close) / max(close - stop, 0.01), 2)
-    else:
-        stop = round(close + risk, 2)
-        target = round(max(0.01, close - reward), 2)
-        rr = round((close - target) / max(stop - close, 0.01), 2)
-    return {
-        "ref_price": round(close, 2),
-        "entry_low": round(close * 0.97, 2),
-        "entry_high": round(close * 1.03, 2),
-        "stop_price": stop,
-        "target_price": target,
-        "reward_risk_ratio": rr,
-    }
+def _build_fundamental_levels(direction: str, close: float, min_rr: float = 2.0,
+                              market: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Bucket 3 levels: risk 12% of price, structure-anchored target within a 60% move (levels.py)."""
+    return build_levels(direction, close, close * 0.12, 3, market, min_rr, entry_band=0.03)
 
 
 def score_bucket_3(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str, Any]]:
@@ -36,6 +23,7 @@ def score_bucket_3(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
     fund = sec.get("fundamentals", {})
     dilution = sec.get("dilution", {})
     options_flow = record.get("options_flow") or {}
+    ctx = candidate_context(record)
 
     ticker = str(record["ticker"]).upper()
     close = market.get("close")
@@ -135,58 +123,80 @@ def score_bucket_3(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
                 f"BEARISH OPTIONS FLOW DIVERGENCE: elevated put flow (P/C vol {options_flow.get('put_call_volume_ratio')})."
             )
 
-        levels = _build_fundamental_levels("LONG", close, cfg.min_reward_risk_ratio)
-        playbook = build_options_playbook(
-            "LONG",
-            "1-6m+",
-            levels["ref_price"],
-            levels["entry_low"],
-            levels["entry_high"],
-            levels["stop_price"],
-            levels["target_price"],
-            options_flow,
-        )
-        candidates.append(
-            {
-                "ticker": ticker,
-                "bucket": 3,
-                "horizon": "1-6m+",
-                "direction": "LONG",
-                "strategy_style": style,
-                "score": round(score, 2),
-                "market_cap": mcap,
-                "rvol_20d": round(market.get("rvol_20d") or 0.0, 2),
-                "is_micro_cap": is_micro_cap,
-                "reasons": reasons,
-                "warnings": long_warnings,
-                "sec_urls": sec.get("sec_urls", []),
-                "fundamentals": fund,
-                "metrics": market,
-                "options_flow": options_flow,
-                "options_playbook": playbook,
-                **levels,
-            }
-        )
+        levels = _build_fundamental_levels("LONG", close, cfg.min_reward_risk_ratio, market=market)
+        if levels is not None:  # None: no reachable structure-anchored target at the minimum R:R
+            playbook = build_options_playbook(
+                "LONG",
+                "1-6m+",
+                levels["ref_price"],
+                levels["entry_low"],
+                levels["entry_high"],
+                levels["stop_price"],
+                levels["target_price"],
+                options_flow,
+            )
+            candidates.append(
+                {
+                    "ticker": ticker,
+                    "bucket": 3,
+                    "horizon": "1-6m+",
+                    "direction": "LONG",
+                    "strategy_style": style,
+                    "score": round(score, 2),
+                    "market_cap": mcap,
+                    "rvol_20d": round(market.get("rvol_20d") or 0.0, 2),
+                    "is_micro_cap": is_micro_cap,
+                    "reasons": reasons,
+                    "warnings": long_warnings,
+                    "sec_urls": sec.get("sec_urls", []),
+                    "fundamentals": fund,
+                    "metrics": market,
+                    "options_flow": options_flow,
+                    "options_playbook": playbook,
+                    **ctx,
+                    **levels,
+                }
+            )
 
     # --- SHORT: Forensic Red Flags ---
-    high_accruals = bool(accrual_ratio is not None and accrual_ratio > 0.08)
-    runway_dilution = bool(
-        runway_q is not None and runway_q < 4.0 and dilution.get("has_active_shelf_90d")
-    )
-    distress = bool(altman_z is not None and altman_z < 1.8)
+    # Each flag fires only where it fits the company's sector (sec_edgar.forensic_applicability: no Altman Z,
+    # accrual or runway flag for banks and insurers; no Altman Z for REITs; no Altman Z or accrual flag for
+    # pre-revenue drug developers). A flag that tripped but does not apply is listed in forensic_flags, never hidden.
+    applies = ctx["forensic_applicability"]
+    raw_flags = {
+        "accrual": bool(accrual_ratio is not None and accrual_ratio > 0.08),
+        "runway": bool(runway_q is not None and runway_q < 4.0 and dilution.get("has_active_shelf_90d")),
+        "altman_z": bool(altman_z is not None and altman_z < 1.8),
+    }
+    forensic_flags = [
+        {"flag": name, "tripped": tripped, "applies": bool(applies[name]),
+         "value": {"accrual": accrual_ratio, "runway": runway_q, "altman_z": altman_z}[name],
+         "threshold": {"accrual": "> 0.08", "runway": "< 4 quarters with an active shelf", "altman_z": "< 1.8"}[name]}
+        for name, tripped in raw_flags.items()
+    ]
+    high_accruals = raw_flags["accrual"] and applies["accrual"]
+    runway_dilution = raw_flags["runway"] and applies["runway"]
+    distress = raw_flags["altman_z"] and applies["altman_z"]
+    not_applied = [f["flag"] for f in forensic_flags if f["tripped"] and not f["applies"]]
 
     if high_accruals or runway_dilution or distress:
         score = 65.0
         reasons = []
         warnings: list[str] = []
+        if not_applied:
+            warnings.append(
+                f"Not counted for this sector ({applies['group']}, {applies['basis']}): {', '.join(not_applied)} flag."
+            )
 
         if high_accruals:
             score += 15.0
             reasons.append(f"Accrual divergence: (NI - OCF)/Assets = {accrual_ratio * 100:.1f}% (>8%)")
         if runway_dilution:
             score += 15.0
+            liquid = fund.get("liquid_assets")
             reasons.append(
                 f"Cash runway {runway_q:.1f} quarters (<4q) with active shelf ({', '.join(dilution.get('recent_forms', []))})"
+                + (f"; cash and short-term investments ${liquid:,.0f}" if liquid is not None else "")
             )
         if distress:
             score += 12.0
@@ -211,37 +221,40 @@ def score_bucket_3(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
                 f"BULLISH CALL FLOW SQUEEZE RISK: elevated call flow (P/C vol {options_flow.get('put_call_volume_ratio')})."
             )
 
-        levels = _build_fundamental_levels("SHORT", close, cfg.min_reward_risk_ratio)
-        playbook = build_options_playbook(
-            "SHORT",
-            "1-6m+",
-            levels["ref_price"],
-            levels["entry_low"],
-            levels["entry_high"],
-            levels["stop_price"],
-            levels["target_price"],
-            options_flow,
-        )
-        candidates.append(
-            {
-                "ticker": ticker,
-                "bucket": 3,
-                "horizon": "1-6m+",
-                "direction": "SHORT",
-                "score": round(score, 2),
-                "market_cap": mcap,
-                "rvol_20d": round(market.get("rvol_20d") or 0.0, 2),
-                "is_micro_cap": is_micro_cap,
-                "reasons": reasons,
-                "warnings": warnings,
-                "sec_urls": sec.get("sec_urls", []),
-                "fundamentals": fund,
-                "dilution": dilution,
-                "metrics": market,
-                "options_flow": options_flow,
-                "options_playbook": playbook,
-                **levels,
-            }
-        )
+        levels = _build_fundamental_levels("SHORT", close, cfg.min_reward_risk_ratio, market=market)
+        if levels is not None:  # None: no reachable structure-anchored target at the minimum R:R
+            playbook = build_options_playbook(
+                "SHORT",
+                "1-6m+",
+                levels["ref_price"],
+                levels["entry_low"],
+                levels["entry_high"],
+                levels["stop_price"],
+                levels["target_price"],
+                options_flow,
+            )
+            candidates.append(
+                {
+                    "ticker": ticker,
+                    "bucket": 3,
+                    "horizon": "1-6m+",
+                    "direction": "SHORT",
+                    "score": round(score, 2),
+                    "market_cap": mcap,
+                    "rvol_20d": round(market.get("rvol_20d") or 0.0, 2),
+                    "is_micro_cap": is_micro_cap,
+                    "reasons": reasons,
+                    "warnings": warnings,
+                    "sec_urls": sec.get("sec_urls", []),
+                    "fundamentals": fund,
+                    "dilution": dilution,
+                    "metrics": market,
+                    "options_flow": options_flow,
+                    "options_playbook": playbook,
+                    **ctx,
+                    "forensic_flags": forensic_flags,
+                    **levels,
+                }
+            )
 
     return candidates

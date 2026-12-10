@@ -17,8 +17,14 @@ OTHER_ALLOWED_EXCHANGES = {"N": "NYSE", "A": "NYSE AMERICAN"}
 
 EXCLUDED_NAME_RE = re.compile(
     r"\b(warrant|warrants|right|rights|unit|units|preferred|depositary|notes|"
-    r"debenture|etf|etn|trust|fund|acquisition corp|spac|subordinated)\b",
+    r"debenture|etf|etn|fund|acquisition corp|spac|subordinated)\b",
     re.IGNORECASE,
+)
+# "Trust" alone dropped operating companies (Northern Trust, Digital Realty Trust, Blackstone Mortgage Trust);
+# a name with "trust" is excluded only when nothing marks it as an operating company's common stock.
+TRUST_RE = re.compile(r"\btrust\b", re.IGNORECASE)
+OPERATING_NAME_RE = re.compile(
+    r"\b(corporation|corp|bancorp|bancshares|financial|realty|properties|common stock)\b", re.IGNORECASE
 )
 COMMON_SYMBOL_RE = re.compile(r"^[A-Z]{1,5}$")
 
@@ -28,6 +34,8 @@ def _is_common_equity(symbol: str, security_name: str, etf_flag: str, test_flag:
     if not sym or not COMMON_SYMBOL_RE.match(sym):
         return False
     if etf_flag.strip().upper() == "Y" or test_flag.strip().upper() == "Y":
+        return False
+    if TRUST_RE.search(security_name or "") and not OPERATING_NAME_RE.search(security_name or ""):
         return False
     if EXCLUDED_NAME_RE.search(security_name or ""):
         return False
@@ -112,6 +120,8 @@ def select_pass2_candidates(
     finra_maps: list[dict[str, Any]],
     cfg: UniverseConfig,
     max_enrich: int = 150,
+    ftd: dict[str, list[Any]] | None = None,
+    ftd_dates: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Pass-1 deterministic pre-screener selecting balanced Long & Short candidates for Pass-2 SEC enrichment.
 
@@ -147,7 +157,8 @@ def select_pass2_candidates(
         gap_pct = float(d.get("gap_pct") or 0.0)
         atr_ext = d.get("atr_extension")
 
-        short_info = summarize_short_trends(finra_maps, sym)
+        short_info = summarize_short_trends(finra_maps, sym, ftd_records=(ftd or {}).get(sym), ftd_dates=ftd_dates,
+                                            float_shares=d.get("float_shares"))
         short_ratio = float(short_info.get("latest_short_vol_ratio") or 0.0)
         rising_short = bool(short_info.get("rising_short_trend"))
 
@@ -174,13 +185,19 @@ def select_pass2_candidates(
             if short_ratio > 0.50:
                 long_score += 42.0 + (short_ratio - 0.50) * 40.0
                 long_tags.append("b2_squeeze_reclaim_long")
+                if short_info.get("ftd_spike"):  # the bucket 2 squeeze long needs it, so rank those first
+                    long_score += 8.0
+                    long_tags.append("ftd_spike")
             elif rvol >= 1.5:
                 long_score += 24.0
                 long_tags.append("b2_ema20_reclaim_long")
 
         # Bucket 3 Long: within 25% of 52-week low with stabilizing relative strength
         if low_52w is not None and low_52w > 0 and close <= low_52w * 1.25 and d.get("stabilizing_rs"):
-            long_score += 32.0
+            # Continuous, not a flat 32: a flat score tied hundreds of names and the stable sort then handed the
+            # enrichment slots out alphabetically. Closer to the 52-week low and heavier volume rank higher.
+            closeness = 1.0 - (close / low_52w - 1.0) / 0.25  # 1 at the low, 0 at +25%
+            long_score += 32.0 + 8.0 * max(0.0, min(closeness, 1.0)) + min(max(rvol, 0.0), 3.0)
             long_tags.append("b3_value_base_long")
 
         if long_score > 0:
@@ -203,7 +220,9 @@ def select_pass2_candidates(
 
             # Bucket 3 Short: persistent structural downtrend below SMA50 & SMA200
             if sma200 is not None and close < sma50 < sma200 and not d.get("stabilizing_rs"):
-                short_score += 28.0
+                # Continuous, not a flat 28 (same alphabetical-tie problem): deeper below the 200-day ranks higher.
+                depth = (sma200 - close) / sma200 if sma200 > 0 else 0.0
+                short_score += 28.0 + min(max(depth, 0.0) * 40.0, 12.0) + min(max(rvol, 0.0), 3.0)
                 short_tags.append("b3_forensic_downtrend_short")
 
         if short_score > 0:
@@ -233,3 +252,47 @@ def select_pass2_candidates(
                 chosen[item["ticker"]] = item
 
     return sorted(chosen.values(), key=lambda x: x["pass1_score"], reverse=True)
+
+
+FUNDAMENTAL_MIN_YOY = 0.15  # same bar as bucket 3's quality-growth long (dual_strategy.growth_min_ttm_rev_growth)
+
+
+def select_fundamental_prescreen(
+    snapshots: dict[str, Any],
+    revenue_growth: dict[str, dict[str, Any]],
+    cfg: UniverseConfig,
+    slots: int,
+    exclude: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Fundamentals-first Pass-1 path (review item 15): companies whose latest reported quarter's revenue grew at
+    least 15% on the same quarter a year earlier, trading above their 50- or 200-day average, liquid enough to pass
+    the universe floors. Needs no price trigger, so a quiet quality-growth company can reach enrichment and bucket 3.
+    `revenue_growth`: {ticker: {"yoy": float, "period": "CY2026Q3", ...}} from the SEC frames API. Ranked by growth
+    (capped at +100% so a tiny base doesn't dominate); `exclude` holds tickers the price path already chose."""
+    exclude = exclude or set()
+    floor = max(cfg.growth_min_ttm_rev_growth, FUNDAMENTAL_MIN_YOY)
+    pool: list[dict[str, Any]] = []
+    for sym, g in revenue_growth.items():
+        if sym in exclude or sym in cfg.do_not_trade or sym not in snapshots:
+            continue
+        yoy = g.get("yoy")
+        if yoy is None or yoy < floor:
+            continue
+        snap = snapshots[sym]
+        d = snap.to_dict() if hasattr(snap, "to_dict") else dict(snap)
+        close, addv = d.get("close"), d.get("avg_dollar_vol_20d")
+        if close is None or float(close) < cfg.min_price or addv is None or float(addv) < cfg.min_avg_dollar_vol_20d:
+            continue
+        sma50, sma200 = d.get("sma50"), d.get("sma200")
+        if not ((sma50 is not None and close > sma50) or (sma200 is not None and close > sma200)):
+            continue
+        capped = min(float(yoy), 1.0)
+        pool.append({
+            "ticker": sym,
+            "side": "LONG",
+            "pass1_score": round(30.0 + capped * 30.0, 2),
+            "tags": ["b3_fundamental_growth_long"],
+            "revenue_growth": {k: g.get(k) for k in ("period", "revenue", "prior_year_revenue", "yoy")},
+        })
+    pool.sort(key=lambda x: (min(x["revenue_growth"]["yoy"], 1.0), x["ticker"]), reverse=True)
+    return pool[: max(0, slots)]

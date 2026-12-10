@@ -3,19 +3,30 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import re
+import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
 import requests
 
 from src.config import get_sec_user_agent
 
-POSITIVE_8K_ITEMS = {"1.01", "2.02", "8.01"}
-NEGATIVE_8K_ITEMS = {"1.02", "2.06", "3.01", "4.02"}
+# 2.02 (results of operations) is any earnings release, good or bad, and 8.01 (other events) is any press release:
+# neither has a sign of its own (fork Part B bug 3, 2026-12-10). classify_8k_items marks them EARNINGS / UNSIGNED and
+# sign_events_by_reaction signs them by how the stock moved after the filing (not by a later, unrelated gap).
+POSITIVE_8K_ITEMS = {"1.01"}
+EARNINGS_8K_ITEMS = {"2.02"}
+UNSIGNED_8K_ITEMS = {"8.01"}
+REACTION_THRESHOLD = 0.03  # a move of 3% or more from the close before the filing signs the event
+# 1.03 bankruptcy, 2.04 debt acceleration, 3.02 unregistered share sale (dilution) and 4.01 auditor change were
+# NEUTRAL in Ted's set, so a filing pairing 1.01 with 3.02 read as POSITIVE (review of his code, 2026-12-10).
+NEGATIVE_8K_ITEMS = {"1.02", "1.03", "2.04", "2.06", "3.01", "3.02", "4.01", "4.02"}
 DILUTION_FORMS = {"S-3", "S-3ASR", "S-3/A", "424B5", "F-3", "F-3ASR"}
 
 
@@ -67,8 +78,10 @@ class Form4Transaction:
 class EightKEvent:
     filing_date: str
     items: list[str]
-    sentiment: str  # "POSITIVE" | "NEGATIVE" | "MIXED" | "NEUTRAL"
+    sentiment: str  # "POSITIVE" | "NEGATIVE" | "MIXED" | "EARNINGS" | "UNSIGNED" | "NEUTRAL"
     filing_url: str = ""
+    sentiment_basis: str = ""  # set by sign_events_by_reaction for EARNINGS / UNSIGNED events
+    reaction_return: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -111,8 +124,17 @@ class XbrlFundamentals:
     derived_market_cap: float | None = None
     derived_enterprise_value: float | None = None
     accrual_ratio: float | None = None        # (Net Income - OCF) / Total Assets
-    cash_runway_quarters: float | None = None  # Cash / quarterly burn if OCF < 0
+    cash_runway_quarters: float | None = None  # (cash + short-term investments) / quarterly burn if OCF < 0
     altman_z: float | None = None
+    # Added 2026-12-03 (model decision review items 2 and 15)
+    short_term_investments: float | None = None  # short-term investments / marketable securities, same balance date
+    liquid_assets: float | None = None           # cash + short-term investments: the runway and net-debt cash
+    ttm_period_end: str | None = None            # end date of the trailing twelve months used for the flow figures
+    ttm_method: str | None = None                # "4q" (last annual + YTD - prior YTD, or four quarters),
+                                                 # "annual" (latest report is a 10-K) or "latest_filing" (fallback)
+    latest_quarter_revenue: float | None = None
+    latest_quarter_end: str | None = None
+    latest_quarter_yoy_growth: float | None = None  # latest 3-month revenue vs the same quarter a year earlier
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -195,7 +217,10 @@ def parse_form4_xml(xml_text: str, filing_url: str = "") -> list[Form4Transactio
 
 
 def classify_8k_items(items: list[str]) -> str:
-    """Classify 8-K item codes into POSITIVE / NEGATIVE / MIXED / NEUTRAL."""
+    """Classify 8-K item codes into POSITIVE / NEGATIVE / MIXED / EARNINGS / UNSIGNED / NEUTRAL.
+
+    EARNINGS: an earnings release (2.02) with no other signed item. UNSIGNED: an other-events release (8.01) with no
+    other signed item. Ingest signs both by the price reaction after the filing (sign_events_by_reaction)."""
     normalized = {str(i).strip() for i in items if str(i).strip()}
     has_pos = bool(normalized & POSITIVE_8K_ITEMS)
     has_neg = bool(normalized & NEGATIVE_8K_ITEMS)
@@ -205,7 +230,43 @@ def classify_8k_items(items: list[str]) -> str:
         return "NEGATIVE"
     if has_pos:
         return "POSITIVE"
+    if normalized & EARNINGS_8K_ITEMS:
+        return "EARNINGS"
+    if normalized & UNSIGNED_8K_ITEMS:
+        return "UNSIGNED"
     return "NEUTRAL"
+
+
+def sign_events_by_reaction(
+    events: list[dict[str, Any]],
+    recent_ohlc: list[dict[str, Any]] | None,
+    threshold: float = REACTION_THRESHOLD,
+) -> list[dict[str, Any]]:
+    """Sign EARNINGS / UNSIGNED 8-K events (in place) by the stock's move after the filing.
+
+    prior = the last completed session dated before the filing; after = the first two sessions dated on or after it.
+    reaction = close of the last `after` session / prior close - 1. +threshold or more is POSITIVE, -threshold or less
+    is NEGATIVE, otherwise NEUTRAL. With no session since the filing the event keeps its label and says why.
+    """
+    bars = sorted((b for b in (recent_ohlc or []) if b.get("date") and b.get("close")), key=lambda b: str(b["date"]))
+    for ev in events:
+        if ev.get("sentiment") not in ("EARNINGS", "UNSIGNED"):
+            continue
+        fdate = str(ev.get("filing_date") or "")[:10]
+        prior = [b for b in bars if str(b["date"])[:10] < fdate]
+        after = [b for b in bars if str(b["date"])[:10] >= fdate][:2]
+        if not prior or not after:
+            ev["sentiment_basis"] = ("no completed session since the filing" if not after
+                                     else "no price before the filing to compare with")
+            ev["reaction_return"] = None
+            continue
+        ret = float(after[-1]["close"]) / float(prior[-1]["close"]) - 1.0
+        ev["reaction_return"] = round(ret, 4)
+        ev["sentiment"] = "POSITIVE" if ret >= threshold else ("NEGATIVE" if ret <= -threshold else "NEUTRAL")
+        ev["sentiment_basis"] = (f"stock moved {ret * 100:+.1f}% from the close before the filing to "
+                                 f"{str(after[-1]['date'])[:10]}")
+        ev["signed_by"] = "reaction"
+    return events
 
 
 def evaluate_baby_shelf(
@@ -230,9 +291,11 @@ def _latest_fact_series(
     tag_candidates: list[str],
     unit: str = "USD",
     forms: set[str] | None = None,
+    newest: bool = False,
 ) -> list[dict[str, Any]]:
-    """Extract sorted fact entries for the first matching XBRL tag."""
+    """Extract sorted fact entries for the first matching XBRL tag (newest=True: the tag with the newest period)."""
     allowed_forms = forms or {"10-K", "10-Q"}
+    found: list[list[dict[str, Any]]] = []
     for tag in tag_candidates:
         node = us_gaap.get(tag)
         if not node:
@@ -244,8 +307,99 @@ def _latest_fact_series(
         ]
         if filtered:
             filtered.sort(key=lambda e: (e.get("end", ""), e.get("filed", "")))
-            return filtered
+            if not newest:
+                return filtered
+            found.append(filtered)
+    if found:
+        # Companies switch tags (e.g. Revenues -> RevenueFromContract...): use the tag with the newest period, the
+        # first-listed tag winning a tie. ARVN's first revenue tag stopped in 2021 (live probe 2026-12-03).
+        return max(enumerate(found), key=lambda x: (x[1][-1].get("end", ""), -x[0]))[1]
     return []
+
+
+def _iso(s: Any) -> dt.date | None:
+    try:
+        return dt.date.fromisoformat(str(s)[:10])
+    except (TypeError, ValueError):
+        return None
+
+
+def _dedupe_periods(entries: list[dict[str, Any]]) -> list[tuple[dt.date, dt.date, float]]:
+    """One value per (start, end) duration: the most recently filed one (a restatement replaces the original).
+    companyfacts repeats each period in every later filing that shows it as a comparative."""
+    best: dict[tuple[dt.date, dt.date], tuple[str, float]] = {}
+    for e in entries:
+        s, en = _iso(e.get("start")), _iso(e.get("end"))
+        if s is None or en is None or e.get("val") is None:
+            continue
+        filed = str(e.get("filed", ""))
+        if (s, en) not in best or filed >= best[(s, en)][0]:
+            best[(s, en)] = (filed, float(e["val"]))
+    return [(s, en, v) for (s, en), (_f, v) in best.items()]
+
+
+def _near(a: dt.date, b: dt.date, tol: int = 12) -> bool:
+    return abs((a - b).days) <= tol
+
+
+def _dur(p: tuple[dt.date, dt.date, float]) -> int:
+    return (p[1] - p[0]).days
+
+
+def _ttm_ending(periods: list[tuple[dt.date, dt.date, float]], end: dt.date) -> tuple[float | None, str | None]:
+    """Twelve-month value ending near `end`: an annual figure; else last annual + current YTD - prior-year YTD
+    (the YTD may be a single quarter); else four discrete quarters. (None, None) when the filings don't allow it.
+    The 12-day tolerances absorb 52/53-week fiscal years."""
+    annual = [p for p in periods if 350 <= _dur(p) <= 380 and _near(p[1], end)]
+    if annual:
+        return max(annual, key=lambda p: p[1])[2], "annual"
+    for ytd in sorted((p for p in periods if 75 <= _dur(p) < 350 and _near(p[1], end)), key=_dur, reverse=True):
+        fy = [p for p in periods if 350 <= _dur(p) <= 380 and _near(p[1], ytd[0] - dt.timedelta(days=1))]
+        prior = [p for p in periods if abs(_dur(p) - _dur(ytd)) <= 12 and _near(p[1], ytd[1] - dt.timedelta(days=365))]
+        if fy and prior:
+            return fy[0][2] + ytd[2] - prior[0][2], "4q"
+    quarters = [p for p in periods if 75 <= _dur(p) <= 100]
+    picked = []
+    for k in range(4):
+        hit = [p for p in quarters if _near(p[1], end - dt.timedelta(days=91 * k), 15)]
+        if not hit:
+            break
+        picked.append(hit[0][2])
+    if len(picked) == 4:
+        return sum(picked), "4q"
+    return None, None
+
+
+def ttm_flow(entries: list[dict[str, Any]]) -> tuple[float | None, float | None, str | None, str | None]:
+    """(ttm, prior-year ttm, period end ISO, method) for a flow tag (revenue, OCF, net income ...) from the last four
+    quarterly reports, so a company whose last 10-K is a year old is measured on current figures."""
+    periods = _dedupe_periods(entries)
+    if not periods:
+        return None, None, None, None
+    for end in sorted({p[1] for p in periods}, reverse=True)[:4]:
+        val, method = _ttm_ending(periods, end)
+        if val is not None:
+            prior, _ = _ttm_ending(periods, end - dt.timedelta(days=365))
+            return val, prior, end.isoformat(), method
+    return None, None, None, None
+
+
+def _quarter_figures(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """Latest discrete (3-month) quarter, its QoQ change and its change vs the same quarter a year earlier.
+    Only 3-month durations count: 10-Q facts also carry 6- and 9-month YTD values that must not be compared."""
+    qs = sorted((p for p in _dedupe_periods(entries) if 75 <= _dur(p) <= 100), key=lambda p: p[1])
+    out: dict[str, Any] = {"latest": None, "end": None, "qoq": None, "yoy": None}
+    if not qs:
+        return out
+    last = qs[-1]
+    out.update(latest=last[2], end=last[1].isoformat())
+    prev = [p for p in qs if _near(p[1], last[1] - dt.timedelta(days=91), 15)]
+    if prev and prev[-1][2] != 0:
+        out["qoq"] = (last[2] - prev[-1][2]) / abs(prev[-1][2])
+    yago = [p for p in qs if _near(p[1], last[1] - dt.timedelta(days=365))]
+    if yago and yago[-1][2] != 0:
+        out["yoy"] = (last[2] - yago[-1][2]) / abs(yago[-1][2])
+    return out
 
 
 def _latest_annual_or_quarterly(entries: list[dict[str, Any]], annual_only: bool = False) -> float | None:
@@ -283,14 +437,16 @@ def extract_xbrl_fundamentals(
     )
     effective_mcap = market_cap if (market_cap is not None and market_cap > 0) else derived_mcap
 
-    rev_entries = _latest_fact_series(
-        us_gaap,
-        [
-            "RevenueFromContractWithCustomerExcludingAssessedTax",
-            "Revenues",
-            "SalesRevenueNet",
-        ],
-    )
+    # Revenue: the periods of all three tags together (each period once, the first-listed tag first), because filers
+    # mix them: ARVN's last annual is under Revenues and its 2026 quarters under RevenueFromContract... (live probe
+    # 2026-12-03), and neither tag alone gives a trailing twelve months.
+    rev_entries: list[dict[str, Any]] = []
+    claimed: set[tuple[Any, Any]] = set()
+    for tag in ("RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues", "SalesRevenueNet"):
+        ents = _latest_fact_series(us_gaap, [tag])
+        rev_entries += [e for e in ents if (e.get("start"), e.get("end")) not in claimed]
+        claimed |= {(e.get("start"), e.get("end")) for e in ents}
+    rev_entries.sort(key=lambda e: (e.get("end", ""), e.get("filed", "")))
     ocf_entries = _latest_fact_series(us_gaap, ["NetCashProvidedByUsedInOperatingActivities"])
     capex_entries = _latest_fact_series(
         us_gaap,
@@ -299,7 +455,7 @@ def extract_xbrl_fundamentals(
             "CapitalExpendituresIncurredButNotYetPaid",
         ],
     )
-    ni_entries = _latest_fact_series(us_gaap, ["NetIncomeLoss", "ProfitLoss"])
+    ni_entries = _latest_fact_series(us_gaap, ["NetIncomeLoss", "ProfitLoss"], newest=True)
     assets_entries = _latest_fact_series(us_gaap, ["Assets"])
     liab_entries = _latest_fact_series(us_gaap, ["Liabilities"])
     curr_assets_entries = _latest_fact_series(us_gaap, ["AssetsCurrent"])
@@ -309,6 +465,7 @@ def extract_xbrl_fundamentals(
     da_entries = _latest_fact_series(
         us_gaap,
         ["DepreciationDepletionAndAmortization", "DepreciationAndAmortization"],
+        newest=True,
     )
     cash_entries = _latest_fact_series(
         us_gaap,
@@ -317,43 +474,86 @@ def extract_xbrl_fundamentals(
             "CashCashEquivalentsAndShortTermInvestments",
         ],
     )
+    combined_cash_entries = _latest_fact_series(us_gaap, ["CashCashEquivalentsAndShortTermInvestments"])
+    # Aggregates (each already includes the components below), in order of preference; the components are separate
+    # classifications of debt securities and add up.
+    sti_aggregate_tags = ["ShortTermInvestments", "MarketableSecuritiesCurrent"]
+    sti_component_tags = [
+        "AvailableForSaleSecuritiesDebtSecuritiesCurrent",
+        "HeldToMaturitySecuritiesCurrent",
+    ]
     debt_long = _latest_fact_series(us_gaap, ["LongTermDebtNoncurrent", "LongTermDebt"])
     debt_short = _latest_fact_series(us_gaap, ["DebtCurrent", "ShortTermBorrowings", "LongTermDebtCurrent"])
 
-    # Annual (10-K / FY) revenues for YoY/TTM growth, plus quarterly for QoQ
-    fy_revs = [e for e in rev_entries if e.get("form") == "10-K" or e.get("fp") == "FY"]
-    q_revs = [e for e in rev_entries if e.get("form") == "10-Q" and e.get("fp") in {"Q1", "Q2", "Q3", "Q4"}]
-
-    ttm_rev = float(fy_revs[-1]["val"]) if fy_revs else _latest_annual_or_quarterly(rev_entries)
-    prior_ttm_rev = float(fy_revs[-2]["val"]) if len(fy_revs) >= 2 else None
+    # Trailing twelve months from the last four quarterly reports (10-Q YTD + last 10-K); the old last-two-annuals
+    # figure (up to 15 months stale) is kept only as the fallback when the filings don't allow a TTM.
+    ttm_rev, prior_ttm_rev, ttm_end, ttm_method = ttm_flow(rev_entries)
+    if ttm_rev is None:
+        fy_revs = [e for e in rev_entries if e.get("form") == "10-K" or e.get("fp") == "FY"]
+        ttm_rev = float(fy_revs[-1]["val"]) if fy_revs else _latest_annual_or_quarterly(rev_entries)
+        prior_ttm_rev = float(fy_revs[-2]["val"]) if len(fy_revs) >= 2 else None
+        ttm_end = str(fy_revs[-1]["end"]) if fy_revs else None
+        ttm_method = "latest_filing" if ttm_rev is not None else None
     ttm_rev_growth = (
         (ttm_rev - prior_ttm_rev) / abs(prior_ttm_rev)
         if ttm_rev is not None and prior_ttm_rev not in (None, 0)
         else None
     )
-    qoq_rev_growth = None
-    if len(q_revs) >= 2 and q_revs[-2]["val"] not in (None, 0):
-        qoq_rev_growth = (float(q_revs[-1]["val"]) - float(q_revs[-2]["val"])) / abs(float(q_revs[-2]["val"]))
+    q_fig = _quarter_figures(rev_entries)
+    qoq_rev_growth = q_fig["qoq"]
 
-    ocf = _latest_annual_or_quarterly(ocf_entries, annual_only=True)
-    capex = _latest_annual_or_quarterly(capex_entries, annual_only=True)
+    def _flow(entries: list[dict[str, Any]]) -> float | None:
+        val = ttm_flow(entries)[0]
+        return val if val is not None else _latest_annual_or_quarterly(entries, annual_only=True)
+
+    ocf = _flow(ocf_entries)
+    capex = _flow(capex_entries)
     fcf = (ocf - abs(capex)) if (ocf is not None and capex is not None) else ocf
 
-    net_income = _latest_annual_or_quarterly(ni_entries, annual_only=True)
+    net_income = _flow(ni_entries)
     total_assets = _latest_annual_or_quarterly(assets_entries)
     total_liabilities = _latest_annual_or_quarterly(liab_entries)
     current_assets = _latest_annual_or_quarterly(curr_assets_entries)
     current_liabilities = _latest_annual_or_quarterly(curr_liab_entries)
     retained_earnings = _latest_annual_or_quarterly(ret_earn_entries)
-    ebit = _latest_annual_or_quarterly(ebit_entries, annual_only=True)
-    da = _latest_annual_or_quarterly(da_entries, annual_only=True)
+    ebit = _flow(ebit_entries)
+    da = _flow(da_entries)
     ebitda = (ebit + abs(da)) if (ebit is not None and da is not None) else ebit
     cash = _latest_annual_or_quarterly(cash_entries)
+
+    # Runway / net-debt cash includes short-term investments and marketable securities on the same balance date
+    # (a biotech holding most of its money in T-bills is not out of cash). The investment tags overlap, so each
+    # dollar is counted once: the first aggregate tag reported on that date, else the sum of the mutually exclusive
+    # components. The combined cash+investments tag is used only when it carries the latest balance date.
+    sti = None
+    liquid = cash
+    cash_only_entries = _latest_fact_series(us_gaap, ["CashAndCashEquivalentsAtCarryingValue"])
+    cash_only_end = cash_only_entries[-1].get("end") if cash_only_entries else None
+    combined_end = combined_cash_entries[-1].get("end") if combined_cash_entries else None
+    if combined_cash_entries and (cash_only_end is None or combined_end >= cash_only_end):
+        liquid = float(combined_cash_entries[-1]["val"])
+        if cash_only_end == combined_end:
+            sti = max(liquid - float(cash_only_entries[-1]["val"]), 0.0)
+    elif cash_only_entries:
+        cash_now = float(cash_only_entries[-1]["val"])
+
+        def _on_date(tag: str) -> float | None:
+            same_day = [e for e in _latest_fact_series(us_gaap, [tag]) if e.get("end") == cash_only_end]
+            return float(same_day[-1]["val"]) if same_day else None
+
+        for tag in sti_aggregate_tags:
+            sti = _on_date(tag)
+            if sti is not None:
+                break
+        if sti is None:
+            parts = [v for v in (_on_date(t) for t in sti_component_tags) if v is not None]
+            sti = sum(parts) if parts else None
+        liquid = cash_now + (sti or 0.0)
 
     lt_debt_val = _latest_annual_or_quarterly(debt_long) or 0.0
     st_debt_val = _latest_annual_or_quarterly(debt_short) or 0.0
     total_debt = (lt_debt_val + st_debt_val) if (debt_long or debt_short) else None
-    net_debt = (total_debt - cash) if (total_debt is not None and cash is not None) else None
+    net_debt = (total_debt - liquid) if (total_debt is not None and liquid is not None) else None
     derived_ev = (
         round(effective_mcap + (net_debt or 0.0), 2)
         if effective_mcap is not None
@@ -365,10 +565,10 @@ def extract_xbrl_fundamentals(
         accrual_ratio = (net_income - ocf) / total_assets
 
     cash_runway_quarters = None
-    if cash is not None and ocf is not None and ocf < 0:
+    if liquid is not None and ocf is not None and ocf < 0:
         quarterly_burn = abs(ocf) / 4.0
         if quarterly_burn > 0:
-            cash_runway_quarters = cash / quarterly_burn
+            cash_runway_quarters = liquid / quarterly_burn
 
     altman_z = None
     if (
@@ -415,7 +615,76 @@ def extract_xbrl_fundamentals(
         accrual_ratio=accrual_ratio,
         cash_runway_quarters=cash_runway_quarters,
         altman_z=altman_z,
+        short_term_investments=sti,
+        liquid_assets=liquid,
+        ttm_period_end=ttm_end,
+        ttm_method=ttm_method,
+        latest_quarter_revenue=q_fig["latest"],
+        latest_quarter_end=q_fig["end"],
+        latest_quarter_yoy_growth=q_fig["yoy"],
     )
+
+
+# Forensic-flag sector applicability (model decision -- 2026-12-03, review item 2; Ted's critic rule "drop bank Altman Z
+# or biotech XBRL false positives"). By SEC SIC code first, Yahoo sector/industry as the fallback:
+# - Financials (SIC 6000-6499: banks, credit, brokers, insurers): Altman Z, the accrual ratio and cash runway do not
+#   apply. Their operating cash flow carries lending, deposit and trading flows, and leverage is the business model.
+# - REITs (SIC 6798) and real-estate operators (6500-6553): Altman Z does not apply (asset-heavy, levered by design);
+#   accrual and runway still apply.
+# - Pre-revenue drug developers (SIC 2834/2835/2836/8731 with TTM revenue under $50M or none): Altman Z does not apply
+#   (no sales and an accumulated deficit score every one "distressed"), and the accrual ratio does not apply (non-cash
+#   warrant and derivative fair-value gains, and upfront collaboration payments, swing net income away from cash flow).
+#   Cash runway with an active shelf is the flag that fits them.
+FINANCIAL_SIC = range(6000, 6500)
+REAL_ESTATE_SIC = set(range(6500, 6554)) | {6798}
+BIOTECH_SIC = {2834, 2835, 2836, 8731}
+BIOTECH_MIN_REVENUE = 50_000_000.0
+
+
+def forensic_applicability(
+    sic: Any,
+    ttm_revenue: float | None,
+    yahoo_sector: str | None = None,
+    yahoo_industry: str | None = None,
+) -> dict[str, Any]:
+    """Which forensic short flags apply to this company: {"group", "altman_z", "accrual", "runway", "basis"}."""
+    try:
+        code = int(str(sic).strip()) if sic not in (None, "") else None
+    except ValueError:
+        code = None
+    ind = (yahoo_industry or "").lower()
+    sec_ = (yahoo_sector or "").lower()
+    group = "general"
+    basis = f"SIC {code}" if code is not None else "no SIC code"
+    if code is not None:
+        if code in FINANCIAL_SIC:
+            group = "financial"
+        elif code in REAL_ESTATE_SIC:
+            group = "real_estate"
+        elif code in BIOTECH_SIC:
+            group = "biotech"
+    elif sec_ or ind:
+        basis = f"Yahoo sector {yahoo_sector!r} / industry {yahoo_industry!r}"
+        if "reit" in ind or sec_ == "real estate":
+            group = "real_estate"
+        elif sec_ == "financial services" or any(w in ind for w in ("bank", "insurance", "capital markets", "credit")):
+            group = "financial"
+        elif "biotech" in ind or "drug manufacturers - specialty" in ind:
+            group = "biotech"
+    pre_revenue = ttm_revenue is None or ttm_revenue < BIOTECH_MIN_REVENUE
+    if group == "biotech" and not pre_revenue:
+        group = "biotech_commercial"
+    rules = {
+        "financial": (False, False, False),
+        "real_estate": (False, True, True),
+        "biotech": (False, False, True),
+    }
+    altman, accrual, runway = rules.get(group, (True, True, True))
+    return {"group": group, "altman_z": altman, "accrual": accrual, "runway": runway, "basis": basis}
+
+
+class SecAccessBlocked(RuntimeError):
+    """SEC EDGAR refused repeated requests this run; further calls fail fast."""
 
 
 class SecEdgarClient:
@@ -430,29 +699,105 @@ class SecEdgarClient:
         user_agent: str | None = None,
         rate_per_sec: float = 8.0,
         timeout: float = 15.0,
+        cik_cache_path: Path | None = None,
     ) -> None:
+        # Saved copy of the SEC ticker list: written on each good download, read when a download fails (14 days max)
+        self.cik_cache_path = cik_cache_path
+        self.cik_map_source: str | None = None
         self.user_agent = user_agent or get_sec_user_agent()
         self.limiter = TokenBucketRateLimiter(rate_per_sec=rate_per_sec)
         self.timeout = timeout
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": self.user_agent, "Accept-Encoding": "gzip, deflate"})
         self._cik_map: dict[str, int] | None = None
+        self._consecutive_403 = 0
+        self._blocked = False
+
+    # Fork Part B bug 4: a 429 / 503 got no pause and the loop kept firing (which can lengthen an SEC block), and one
+    # error in the ticker map ended the whole ingest. Now: one retry after a pause on 429 / 503 (honouring
+    # Retry-After up to 30 s), and after MAX_403 refusals in a row every later SEC call fails fast.
+    RETRY_STATUSES = (429, 503)
+    RETRY_PAUSE_SEC = 5.0
+    MAX_403 = 3
 
     def _get(self, url: str) -> requests.Response:
-        self.limiter.acquire()
-        resp = self.session.get(url, timeout=self.timeout)
+        if self._blocked:
+            raise SecAccessBlocked("SEC calls stopped for this run after repeated 403 responses")
+        for attempt in (1, 2):
+            self.limiter.acquire()
+            resp = self.session.get(url, timeout=self.timeout)
+            if resp.status_code in self.RETRY_STATUSES and attempt == 1:
+                try:
+                    pause = min(float(resp.headers.get("Retry-After") or self.RETRY_PAUSE_SEC), 30.0)
+                except ValueError:
+                    pause = self.RETRY_PAUSE_SEC
+                time.sleep(pause)
+                continue
+            if resp.status_code == 403:
+                self._consecutive_403 += 1
+                if self._consecutive_403 >= self.MAX_403:
+                    self._blocked = True
+                    print(f"warning: SEC EDGAR refused {self._consecutive_403} requests in a row (403); stopping SEC "
+                          f"calls for this run. Check SEC_USER_AGENT ({self.user_agent!r}).", file=sys.stderr)
+            else:
+                self._consecutive_403 = 0
+            resp.raise_for_status()
+            return resp
         resp.raise_for_status()
         return resp
 
     def get_ticker_cik_map(self) -> dict[str, int]:
         if self._cik_map is None:
-            data = self._get(self.TICKERS_URL).json()
+            try:
+                data = self._get(self.TICKERS_URL).json()
+            except Exception as exc:  # an SEC hiccup must not end the whole ingest
+                saved = self._load_saved_cik_map()
+                if saved is not None:
+                    fetched, mapping = saved
+                    print(f"warning: SEC ticker list not loaded ({type(exc).__name__}); using the copy saved "
+                          f"{fetched}", file=sys.stderr)
+                    self.cik_map_source = f"saved copy {fetched}"
+                    self._cik_map = mapping
+                    return self._cik_map
+                print(f"warning: SEC ticker map not loaded ({type(exc).__name__}: {exc}); "
+                      "SEC filings are unavailable for this run", file=sys.stderr)
+                self.cik_map_source = "unavailable"
+                return {}  # not cached: a later call retries
             self._cik_map = {
                 str(entry["ticker"]).upper(): int(entry["cik_str"])
                 for entry in data.values()
                 if "ticker" in entry and "cik_str" in entry
             }
+            self.cik_map_source = "live"
+            self._save_cik_map(self._cik_map)
         return self._cik_map
+
+    SAVED_CIK_MAP_MAX_AGE_DAYS = 14
+
+    def _save_cik_map(self, mapping: dict[str, int]) -> None:
+        if not self.cik_cache_path or not mapping:
+            return
+        try:
+            path = Path(self.cik_cache_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            tmp.write_text(json.dumps({"fetched": dt.date.today().isoformat(), "map": mapping}), encoding="utf-8")
+            tmp.replace(path)
+        except OSError as exc:
+            print(f"warning: could not save the SEC ticker list ({type(exc).__name__})", file=sys.stderr)
+
+    def _load_saved_cik_map(self) -> tuple[str, dict[str, int]] | None:
+        if not self.cik_cache_path:
+            return None
+        try:
+            raw = json.loads(Path(self.cik_cache_path).read_text(encoding="utf-8"))
+            fetched = dt.date.fromisoformat(str(raw["fetched"]))
+            mapping = {str(k).upper(): int(v) for k, v in raw["map"].items()}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+        if (dt.date.today() - fetched).days > self.SAVED_CIK_MAP_MAX_AGE_DAYS or not mapping:
+            return None
+        return fetched.isoformat(), mapping
 
     def fetch_submissions(self, cik: int) -> dict[str, Any]:
         return self._get(self.SUBMISSIONS_URL.format(cik=cik)).json()
@@ -473,19 +818,32 @@ class SecEdgarClient:
         """Collect Form 4, 8-K, S-3/424B5 dilution status, and XBRL fundamentals for a ticker."""
         cik_map = self.get_ticker_cik_map()
         cik = cik_map.get(ticker.upper())
-        if cik is None:
+        def _empty(has_filings: bool | None, status: str) -> dict[str, Any]:
             return {
-                "cik": None,
-                "has_sec_filings": False,
+                "cik": cik,
+                "has_sec_filings": has_filings,
                 "has_recent_24h_filing": False,
+                "sic": None,
+                "sic_description": None,
                 "form4_transactions": [],
                 "eight_k_events": [],
                 "dilution": DilutionShelfStatus().to_dict(),
                 "fundamentals": XbrlFundamentals().to_dict(),
                 "sec_urls": [],
+                "sec_status": status,
+                "form4_status": status,
+                "fundamentals_status": status,
             }
 
-        sub = self.fetch_submissions(cik)
+        if cik is None:
+            if not cik_map:  # the ticker list itself failed: unknown, not "no filings"
+                return _empty(None, "SEC ticker list not loaded")
+            return _empty(False, "no SEC CIK for this ticker")
+        try:
+            sub = self.fetch_submissions(cik)
+        except Exception as exc:  # one failed SEC read leaves this ticker unknown, never stops the whole ingest
+            # None (not False) so the universe gate does not reject it as "no SEC filings"
+            return _empty(None, f"SEC submissions fetch failed: {type(exc).__name__}")
         recent = sub.get("filings", {}).get("recent", {})
         forms = recent.get("form", [])
         dates = recent.get("filingDate", [])
@@ -506,6 +864,8 @@ class SecEdgarClient:
         cutoff_24h = as_of - dt.timedelta(days=1)
 
         form4_fetched = 0
+        form4_in_window = 0
+        form4_errors = 0
         for idx, form in enumerate(forms):
             fdate_str = dates[idx] if idx < len(dates) else ""
             try:
@@ -535,9 +895,10 @@ class SecEdgarClient:
                     has_recent_24h = True
 
             elif form == "4" and fdate >= cutoff_14d:
+                form4_in_window += 1
                 if fdate >= cutoff_24h:
                     has_recent_24h = True
-                if form4_fetched < max_form4_xmls and url:
+                if form4_fetched + form4_errors < max_form4_xmls and url:
                     # Strip XSLT prefix (e.g. xslF345X05/form4.xml -> form4.xml) to fetch raw XML
                     raw_doc = pdoc.split("/")[-1]
                     raw_xml_url = f"https://www.sec.gov/Archives/edgar/data/{cik}/{acc_nodash}/{raw_doc}"
@@ -548,7 +909,7 @@ class SecEdgarClient:
                         sec_urls.append(url)
                         form4_fetched += 1
                     except Exception:
-                        pass
+                        form4_errors += 1
 
             elif form.upper() in DILUTION_FORMS and fdate >= cutoff_90d:
                 dilution_forms_found.append(form.upper())
@@ -570,19 +931,86 @@ class SecEdgarClient:
         )
 
         fundamentals = XbrlFundamentals()
+        fundamentals_status = "ok"
         try:
             facts = self.fetch_companyfacts(cik)
             fundamentals = extract_xbrl_fundamentals(facts, market_cap=market_cap, ref_price=ref_price)
-        except Exception:
-            pass
+            if fundamentals.ttm_revenue is None and fundamentals.total_assets is None:
+                fundamentals_status = "no usable XBRL figures in the company's filings"
+        except Exception as exc:
+            fundamentals_status = f"XBRL companyfacts fetch failed: {type(exc).__name__}"
+
+        if form4_in_window == 0:
+            form4_status = "no Form 4 filed in the last 14 days"
+        else:
+            form4_status = f"parsed {form4_fetched} of {form4_in_window} Form 4 filings from the last 14 days"
+            if form4_errors:
+                form4_status += f" ({form4_errors} could not be read)"
+            if form4_fetched + form4_errors < form4_in_window:
+                form4_status += f"; the older {form4_in_window - form4_fetched - form4_errors} were not read (cap {max_form4_xmls})"
 
         return {
             "cik": cik,
             "has_sec_filings": True,
             "has_recent_24h_filing": has_recent_24h,
+            "sic": sub.get("sic") or None,
+            "sic_description": sub.get("sicDescription") or None,
             "form4_transactions": [t.to_dict() for t in form4_txs],
             "eight_k_events": [e.to_dict() for e in eight_k_events],
             "dilution": dilution.to_dict(),
             "fundamentals": fundamentals.to_dict(),
             "sec_urls": list(dict.fromkeys(sec_urls))[:10],
+            "sec_status": "ok",
+            "form4_status": form4_status,
+            "form4_filings_in_window": form4_in_window,
+            "form4_filings_parsed": form4_fetched,
+            "fundamentals_status": fundamentals_status,
         }
+
+    FRAMES_URL = "https://data.sec.gov/api/xbrl/frames/us-gaap/{tag}/USD/{period}.json"
+    REVENUE_FRAME_TAGS = ("RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues")
+
+    def fetch_revenue_growth_frames(self, as_of: dt.date) -> dict[int, dict[str, Any]]:
+        """Latest reported calendar quarter's revenue for every SEC filer, with the same quarter a year earlier, from
+        the XBRL frames API (one request per tag and quarter, about 4 in all). {cik: {period, revenue, prior, yoy}}.
+        Feeds the fundamentals-first pre-screen, so a quiet growing company can reach enrichment without a price
+        trigger. Empty dict on any failure (the price-trigger path still runs)."""
+        period = latest_reported_calendar_quarter(as_of)
+        year, q = period
+        out: dict[int, dict[str, Any]] = {}
+        try:
+            cur: dict[int, float] = {}
+            prior: dict[int, float] = {}
+            for tag in self.REVENUE_FRAME_TAGS:
+                for (yy, sink) in ((year, cur), (year - 1, prior)):
+                    data = self._get(self.FRAMES_URL.format(tag=tag, period=f"CY{yy}Q{q}")).json()
+                    for row in data.get("data", []):
+                        cik = row.get("cik")
+                        if cik is not None and row.get("val") is not None and int(cik) not in sink:
+                            sink[int(cik)] = float(row["val"])
+        except Exception as exc:
+            print(f"warning: SEC revenue frames unavailable: {exc}", file=sys.stderr)
+            return {}
+        for cik, rev in cur.items():
+            p = prior.get(cik)
+            out[cik] = {
+                "period": f"CY{year}Q{q}",
+                "revenue": rev,
+                "prior_year_revenue": p,
+                "yoy": ((rev - p) / abs(p)) if p not in (None, 0) else None,
+            }
+        return out
+
+
+def latest_reported_calendar_quarter(as_of: dt.date, filing_lag_days: int = 50) -> tuple[int, int]:
+    """(year, quarter) of the newest calendar quarter that ended at least `filing_lag_days` ago (10-Qs are due 40-45
+    days after quarter end), so most filers have reported it."""
+    d = as_of - dt.timedelta(days=filing_lag_days)
+    q = (d.month - 1) // 3 + 1
+    q_end_month = q * 3
+    q_end = dt.date(d.year, q_end_month, 31 if q_end_month in (3, 12) else 30)
+    if q_end > d:
+        q -= 1
+        if q == 0:
+            return d.year - 1, 4
+    return d.year, q

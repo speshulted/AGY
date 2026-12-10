@@ -1,8 +1,22 @@
-"""Antigravity run_workflow orchestrator for Equity Pulse (Stage 1 -> Stage 2 -> Stage 3)."""
+"""Antigravity run_workflow orchestrator for Equity Pulse (Stage 1 -> Stage 2 -> Stage 3).
+
+Integrates the colleague fork's runner design (dtiger1889-ops/equity_pulse, run_daily.py) into the Antigravity flow:
+- Stage 1: grade-ledger, ingest (with a feed-outage check), screen, enrich (industry funds and peers), shadow rows.
+- Stage 2: one analyst pass per candidate, strongest screen score first, each writing evidence then a card (one retry),
+  plus a daily news check over the open picks.
+- Stage 3: the risk critic reads every analyst's evidence and writes the brief; `repair-report` rewrites the level
+  lines from data, flags unmatched figures and cuts only a failing card; the critic gets one fix pass on validator
+  errors; if the critic fails, the analysts' cards are published marked "Not reviewed by the critic today".
+- Then validate-report, record-ledger, render-html, mark-closes-reported, log-run and notify.
+
+Strictly research-only: nothing here places or routes an order.
+"""
 
 import asyncio
 import datetime as dt
 import json
+import os
+import re
 import sys
 from pathlib import Path
 
@@ -15,126 +29,348 @@ unix_py = repo_root / ".venv" / "bin" / "python"
 python_exe = str(win_py if win_py.exists() else (unix_py if unix_py.exists() else sys.executable))
 
 run_date = args.get("date") or dt.date.today().isoformat()
-smoke_args = ["--smoke"] if args.get("smoke", False) else []
+smoke = bool(args.get("smoke", False))
+smoke_args = ["--smoke"] if smoke else []
 tickers_args = ["--tickers", str(args["tickers"])] if args.get("tickers") else []
 dry_run_args = ["--dry-run"] if args.get("dry_run_notify", False) else []
+max_writeups = int(args.get("max_writeups") or 18)
+analyst_concurrency = int(args.get("analyst_concurrency") or 6)
+MODEL_LABEL = "antigravity-workflow"
 
-candidates_path = repo_root / "data" / f"candidates_{run_date}.json"
-report_path = repo_root / "reports" / f"{run_date}.md"
+# Optional sandbox folders (smoke tests): every CLI call inherits EP_DATA_DIR / EP_REPORTS_DIR, so the real ledger,
+# candidates and reports are never touched.
+if args.get("data_dir"):
+    os.environ["EP_DATA_DIR"] = str(args["data_dir"])
+if args.get("reports_dir"):
+    os.environ["EP_REPORTS_DIR"] = str(args["reports_dir"])
+data_dir = Path(os.environ.get("EP_DATA_DIR") or repo_root / "data")
+reports_dir = Path(os.environ.get("EP_REPORTS_DIR") or repo_root / "reports")
+candidates_path = data_dir / f"candidates_{run_date}.json"
+report_path = reports_dir / f"{run_date}.md"
+work_dir = data_dir / "work" / run_date
+work_dir.mkdir(parents=True, exist_ok=True)
+specs = repo_root / ".agents" / "agents"
+rules = repo_root / ".agents" / "AGENTS.md"
+forensics_skill = repo_root / ".agents" / "skills" / "sec-forensics" / "SKILL.md"
+HORIZON = {1: "1-5d", 2: "2-8w", 3: "1-6m+"}
 
 
-async def run_cli(cli_args: list[str], label: str) -> str:
-    """Run `python -m src.cli <cli_args>` inside repo_root without requiring `call_tool`."""
+async def run_cli(cli_args: list, label: str, check: bool = True) -> tuple:
+    """Run `python -m src.cli <cli_args>` inside repo_root. Returns (exit code, stdout, stderr)."""
     log(f"Starting: {label}")
     proc = await asyncio.create_subprocess_exec(
-        python_exe,
-        "-m",
-        "src.cli",
-        *cli_args,
-        cwd=str(repo_root),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+        python_exe, "-m", "src.cli", *[str(a) for a in cli_args],
+        cwd=str(repo_root), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
-    stdout_bytes, stderr_bytes = await proc.communicate()
-    stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
-    stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
-    if proc.returncode != 0:
-        detail = "\n".join(part for part in (stderr_text, stdout_text) if part)
-        raise RuntimeError(f"{label} failed (exit {proc.returncode}):\n{detail}")
-    log(f"Completed: {label}")
-    return stdout_text
+    out_b, err_b = await proc.communicate()
+    out = out_b.decode("utf-8", errors="replace").strip()
+    err = err_b.decode("utf-8", errors="replace").strip()
+    if proc.returncode != 0 and check:
+        raise RuntimeError(f"{label} failed (exit {proc.returncode}):\n" + "\n".join(p for p in (err, out) if p))
+    log(f"{'Completed' if proc.returncode == 0 else 'Finished with exit ' + str(proc.returncode)}: {label}")
+    return proc.returncode, out, err
 
 
+def json_tail(text: str):
+    """The last JSON object printed on stdout (ingest prints its stats last)."""
+    for start in [m.start() for m in re.finditer(r"^\{", text, re.MULTILINE)][::-1]:
+        try:
+            return json.loads(text[start:])
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+async def log_run(outcome: str, **kw) -> None:
+    extra = []
+    for key, flag in (("universe", "--universe"), ("with_bars", "--with-bars"), ("candidates", "--candidates-count"),
+                      ("cards", "--cards"), ("calls", "--calls"), ("failed_step", "--failed-step"), ("note", "--note")):
+        if kw.get(key) is not None:
+            extra += [flag, kw[key]]
+    if kw.get("critic_skipped"):
+        extra.append("--critic-skipped")
+    if kw.get("grade_failed"):
+        extra.append("--grade-failed")
+    await run_cli(["log-run", "--date", run_date, "--outcome", outcome, "--model-id", MODEL_LABEL, *extra],
+                  f"Log run line ({outcome})", check=False)
+
+
+def plain_page(summary: str, payload=None, open_check: str | None = None) -> str:
+    """A brief with no cards (feed outage or empty screen) that still carries every mandatory section."""
+    acc = (payload or {}).get("previous_day_accuracy") or {}
+    prior = acc.get("plain_english_summary") or "No prior-day recommendations were recorded."
+    closed = "".join(f"- {c.get('ticker')} ({str(c.get('direction', '')).lower()}, picked {c.get('run_date')}): "
+                     f"{c.get('how_closed') or 'closed'} (closed {c.get('closed_on')})\n"
+                     for c in acc.get("closed_since_last_brief", []) or [])
+    parts = [f"# Equity Pulse Daily Research Brief — {run_date}\n", "## Plain-English Summary\n" + summary + "\n",
+             "## Prior-Day Recommendation Accuracy Review\n" + prior + "\n" + (closed and "\n" + closed)]
+    if open_check:
+        parts.append("## Open Picks Check\n" + open_check.strip() + "\n")
+    parts += ["## Investing Recommendations (Long)\nNo Investing (Long) setups today.\n",
+              "## Short Recommendations\nNo Short setups today.\n"]
+    return "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------------------------------------------
 phase("Stage 1: Quantitative Grade, Ingest & Screen")
 log(f"Running Stage 1 deterministic pipeline for {run_date} in {repo_root}")
-await run_cli(["grade-ledger", "--date", run_date], "Grade historical signal ledger")
-await run_cli(
-    ["ingest", "--date", run_date, *smoke_args, *tickers_args],
-    "Ingest market, SEC EDGAR, and FINRA data",
-)
+rc, _, _ = await run_cli(["grade-ledger", "--date", run_date], "Grade historical signal ledger", check=False)
+grade_failed = rc != 0
+
+rc, ingest_out, ingest_err = await run_cli(["ingest", "--date", run_date, *smoke_args, *tickers_args],
+                                           "Ingest market, SEC EDGAR, FINRA and macro data", check=False)
+stats = json_tail(ingest_out) if rc == 0 else None
+outage = None
+if rc != 0:
+    outage = f"the data download step stopped with an error ({(ingest_err or ingest_out)[-200:]})"
+elif not stats:
+    outage = "the data download step printed no summary"
+else:
+    iwm = stats.get("iwm_as_of")
+    try:
+        if iwm is None or (dt.date.fromisoformat(run_date) - dt.date.fromisoformat(str(iwm)[:10])).days > 4:
+            outage = f"the newest small-cap index price is from {iwm}"
+    except ValueError:
+        outage = f"the small-cap index date could not be read ({iwm})"
+    uni, wb = stats.get("universe_scanned"), stats.get("pass1_ohlcv_loaded")
+    if not outage and (not uni or wb is None or float(wb) / float(uni) < 0.5):
+        outage = f"only {wb} of {uni} stocks got prices"
+    # SEC outage: the analysts and the critic lean on filings, so a run where most SEC reads failed is not a brief.
+    # Tickers with no SEC filer are not counted; a small run (under 20 tickers) is never called an outage on this.
+    feeds = stats.get("feeds") or {}
+    sec_ok, sec_bad = feeds.get("sec_profiles_ok"), feeds.get("sec_profiles_failed")
+    if not outage and isinstance(sec_ok, int) and isinstance(sec_bad, int) and sec_ok + sec_bad >= 20 \
+            and sec_ok < (sec_ok + sec_bad) / 2:
+        outage = f"SEC filings loaded for only {sec_ok} of {sec_ok + sec_bad} stocks"
+
+if outage:
+    log(f"FEED OUTAGE: {outage}")
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(plain_page(f"Today's market data could not be loaded ({outage}), so there is no research "
+                                      "brief today. Open picks keep their grades; nothing was added."), encoding="utf-8")
+    await run_cli(["render-html", "--report", report_path, "--banner",
+                   f"Data feed outage on {run_date}: {outage}."], "Render outage page", check=False)
+    await log_run("outage", note=outage, grade_failed=grade_failed,
+                  universe=(stats or {}).get("universe_scanned"), with_bars=(stats or {}).get("pass1_ohlcv_loaded"))
+    await run_cli(["notify", "--report", report_path, *dry_run_args], "Dispatch outage notice", check=False)
+    raise RuntimeError(f"Feed outage on {run_date}: {outage}. Outage page written to {report_path}.")
+
+universe_n, with_bars_n = stats.get("universe_scanned"), stats.get("pass1_ohlcv_loaded")
 await run_cli(["screen", "--date", run_date], "Run deterministic 3-bucket screener")
+rc, _, err = await run_cli(["enrich", "--candidates", candidates_path, "--only-if-missing", "--budget-sec", 900],
+                           "Enrich candidates (industry funds, small-cap fund, peers)", check=False)
+if rc != 0:
+    log(f"warning: enrichment failed; analysts will see 'not available' industry figures: {err[-300:]}")
+await run_cli(["record-shadow", "--candidates", candidates_path, "--date", run_date],
+              "Record screen-alone baseline rows", check=False)
 
-candidates_data = json.loads(candidates_path.read_text(encoding="utf-8"))
-log(
-    "Stage 1 candidate counts:",
-    {k: len(v) for k, v in candidates_data.get("buckets", {}).items()},
-)
+payload = json.loads(candidates_path.read_text(encoding="utf-8"))
+cands = [c for k in ("bucket_1", "bucket_2", "bucket_3") for c in (payload.get("buckets", {}).get(k) or [])]
+log("Stage 1 candidate counts:", {k: len(v or []) for k, v in payload.get("buckets", {}).items()})
+order = sorted(cands, key=lambda c: -float(c.get("score") or 0.0))  # strongest first, across buckets
+written, over = order[:max_writeups], order[max_writeups:]
 
-phase("Stage 2: Parallel Specialist Subagent Analysis")
-specialists = [
-    {
-        "role": "Catalyst & Swing Analyst (Buckets 1 & 2)",
-        "prompt": (
-            f"Follow the role spec in `{repo_root / '.agents/agents/catalyst-swing-analyst.md'}` and "
-            f"`{repo_root / '.agents/skills/sec-forensics/SKILL.md'}`. "
-            f"Read `{candidates_path}` and analyze ONLY `buckets.bucket_1` and `buckets.bucket_2`. "
-            "Verify qualitative catalyst context without inventing or altering any numeric metric. "
-            "Return Markdown setup cards formatted as `### [LONG|SHORT] TICKER — Bucket N (horizon)` with "
-            "a jargon-free `Plain-English Takeaway` bullet (everyday English, no unexplained acronyms), "
-            "Ref Price, Entry Zone, Stop Price, Target Price (R:R >= 2.0), verified `Options Flow & Chain`, "
-            "explicit numbered `How to Lay This Trade (Call/Put Options — Research Blueprint)` steps copied from `options_playbook`, and mandatory counter-thesis."
-        ),
-    },
-    {
-        "role": "Forensic Fundamental Analyst (Bucket 3)",
-        "prompt": (
-            f"Follow the role spec in `{repo_root / '.agents/agents/forensic-fundamental-analyst.md'}` and "
-            f"`{repo_root / '.agents/skills/sec-forensics/SKILL.md'}`. "
-            f"Read `{candidates_path}` and analyze ONLY `buckets.bucket_3`. "
-            "Verify fundamental/forensic drivers (FCF/EV, accruals, cash runway, S-3 baby-shelf cap, sector applicability) "
-            "without inventing or altering any numeric metric. "
-            "Return Markdown setup cards formatted as `### [LONG|SHORT] TICKER — Bucket 3 (1-6m+)` with "
-            "a jargon-free `Plain-English Takeaway` bullet (everyday English, no unexplained acronyms), "
-            "Ref Price, Entry Zone, Stop Price, Target Price (R:R >= 2.0), verified `Options Flow & Chain`, "
-            "explicit numbered `How to Lay This Trade (Call/Put Options — Research Blueprint)` steps copied from `options_playbook`, and mandatory counter-thesis."
-        ),
-    },
-]
+_, picks_out, _ = await run_cli(["open-picks", "--date", run_date, "--limit", 30], "List open picks", check=False)
+open_picks = (json_tail(picks_out) or {}).get("open_picks") or []
+log(f"{len(written)} candidates to write up ({len(over)} over the cap), {len(open_picks)} open picks to news-check")
 
-drafts = await parallel(
-    specialists,
-    lambda s: agent(
-        s["prompt"],
-        schema={"type": "string"},
-        role=s["role"],
-        type_name="self",
-    ),
-)
+# ---------------------------------------------------------------------------------------------------------------
+phase("Stage 2: Per-Candidate Analyst Passes & Open-Picks Check")
+sem = asyncio.Semaphore(analyst_concurrency)
 
-phase("Stage 3: Adversarial Risk Critic & Deterministic Validation")
-critic_prompt = (
-    f"Follow the role spec in `{repo_root / '.agents/agents/risk-critic.md'}` and rules in `{repo_root / '.agents/AGENTS.md'}`. "
-    f"Audit the Stage 2 drafts below against `{candidates_path}` and `{repo_root / 'config/universe.yaml'}`.\n"
-    f"Drop weak, sector-inappropriate (e.g., bank Altman Z or biotech XBRL false positives), or non-compliant setups, write the final verified report to `{report_path}` "
-    "opening with `## Plain-English Summary`, `## Prior-Day Recommendation Accuracy Review` (using `previous_day_accuracy` verbatim from the candidates JSON), and `## Regime & 30-Day Scorecard`, "
-    "followed by separate `## Investing Recommendations (Long)`, `## Short Recommendations`, and `## Rejected / Filtered Candidates` sections where EVERY surviving finding uses truly jargon-free plain English in its summary/takeaway (zero unexplained acronyms), includes explicit numbered `How to Lay This Trade (Call/Put Options — Research Blueprint)` steps copied verbatim from `options_playbook` in the candidates JSON alongside exact verified technical/options numbers, and every rejection uses plain English, "
-    "and return a brief summary of prior-day accuracy, surviving setups, and rejections.\n\n"
-    f"## Stage 2 Draft — Buckets 1 & 2\n{drafts[0]}\n\n"
-    f"## Stage 2 Draft — Bucket 3\n{drafts[1]}\n"
-)
-critic_summary = await agent(
-    critic_prompt,
-    schema={"type": "string"},
-    role="Risk Critic & Report Finalizer",
-    type_name="self",
-)
-log("Risk critic summary:", critic_summary)
 
-await run_cli(
-    ["validate-report", "--report", str(report_path), "--candidates", str(candidates_path)],
-    "Validate daily report against facts and invariants",
-)
-await run_cli(
-    ["render-html", "--report", str(report_path), "--candidates", str(candidates_path)],
-    "Render graphic HTML web dashboard for daily report",
-)
-await run_cli(
-    ["record-ledger", "--report", str(report_path), "--candidates", str(candidates_path), "--date", run_date],
-    "Record verified signals into SQLite ledger",
-)
-await run_cli(
-    ["notify", "--report", str(report_path), *dry_run_args],
-    "Dispatch daily mobile digest",
-)
+def analyst_prompt(c: dict) -> str:
+    b = int(c["bucket"])
+    spec = specs / ("forensic-fundamental-analyst.md" if b == 3 else "catalyst-swing-analyst.md")
+    one = {"run_date": payload.get("run_date"), "macro": payload.get("macro"), "buckets": {f"bucket_{b}": [c]}}
+    return (
+        f"Follow the role spec in `{spec}` exactly (read it first), plus `{forensics_skill}` and the standing rules in "
+        f"`{rules}`. Research ONE candidate: {c['ticker']} ({c['direction']}, Bucket {b}, {HORIZON[b]}).\n"
+        "Do not edit any file. Return, via finish, your `#### Evidence — TICKER` section followed by the card "
+        "(or the `DROPPED: TICKER — reason` line), in the exact output format of the spec.\n\n"
+        "# candidates JSON\n```json\n" + json.dumps(one, indent=2, default=str) + "\n```\n"
+    )
 
-log(f"Daily scan complete: {report_path}")
+
+async def analyst(c: dict):
+    async with sem:
+        for attempt in (1, 2):
+            try:
+                text = await agent(analyst_prompt(c), schema={"type": "string"},
+                                   role=f"Analyst {c['ticker']} (B{c['bucket']} {c['direction']})", type_name="self")
+                if text and text.strip():
+                    return c, True, text
+            except Exception as exc:  # one retry, then the candidate is listed as write-up failed
+                log(f"warning: analyst pass {attempt} failed for {c['ticker']}: {exc}")
+        return c, False, ""
+
+
+async def open_picks_check():
+    if not open_picks:
+        return None
+    spec = specs / "open-picks-checker.md"
+    try:
+        text = await agent(
+            f"Follow the role spec in `{spec}` exactly (read it first). Do not edit any file. Return the bullets "
+            "via finish.\n\n# open picks JSON\n```json\n"
+            + json.dumps({"run_date": run_date, "open_picks": open_picks}, indent=2, default=str) + "\n```\n",
+            schema={"type": "string"}, role="Open Picks News Check", type_name="self")
+    except Exception as exc:
+        log(f"warning: open-picks check failed: {exc}")
+        return "The open picks could not be checked for news today."
+    ids = ",".join(str(p["id"]) for p in open_picks if p.get("id") is not None)
+    if ids:
+        await run_cli(["mark-picks-checked", "--ids", ids, "--date", run_date], "Mark open picks checked", check=False)
+    return text.strip()
+
+
+if not written:
+    check_text = await open_picks_check()
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(plain_page("No stocks passed today's screen, so there are no new research ideas today.",
+                                      payload, check_text), encoding="utf-8")
+    await run_cli(["validate-report", "--report", report_path, "--candidates", candidates_path], "Validate empty brief")
+    await run_cli(["render-html", "--report", report_path, "--candidates", candidates_path], "Render HTML dashboard")
+    await run_cli(["mark-closes-reported", "--candidates", candidates_path, "--date", run_date],
+                  "Mark reported closes", check=False)
+    await log_run("screen_empty", universe=universe_n, with_bars=with_bars_n, candidates=0, grade_failed=grade_failed)
+    await run_cli(["notify", "--report", report_path, *dry_run_args], "Dispatch daily mobile digest")
+    log(f"Daily scan complete (screen empty): {report_path}")
+else:
+    results = await parallel([*written, None], lambda c: analyst(c) if c is not None else open_picks_check())
+    outs, check_text = results[:-1], results[-1]
+    failed = [c for c, ok, _ in outs if not ok]
+    good = [(c, t) for c, ok, t in outs if ok]
+    if not good:
+        await log_run("error", failed_step="write-ups", candidates=len(cands), grade_failed=grade_failed)
+        raise RuntimeError("Every analyst pass failed; no brief written.")
+
+    # -----------------------------------------------------------------------------------------------------------
+    phase("Stage 3: Adversarial Risk Critic & Deterministic Validation")
+    # The critic's JSON: only the candidates that got a write-up, with the full scorecard (including the
+    # current-setup lines) minus the figures that judge shorts against holding IWM (fork review item 6).
+    keep = {id(c) for c, _ in good}
+    view = dict(payload, buckets={k: [c for c in (v or []) if id(c) in keep] for k, v in payload["buckets"].items()})
+    sc = json.loads(json.dumps(view.get("scorecard") or {}))
+    for entry in (sc.get("buckets") or {}).values():
+        if isinstance(entry, dict):
+            for k in ("pct_beat", "n_beat", "mean_excess"):
+                entry.pop(k, None)
+            if isinstance(entry.get("short"), dict):
+                entry["short"].pop("mean", None)
+            cur = entry.get("current_setup")
+            if isinstance(cur, dict):
+                entry["current_setup"] = {k: cur.get(k) for k in ("since", "since_text") if k in cur}
+    view["scorecard"] = sc
+    critic_json = work_dir / "critic_view.json"
+    critic_json.write_text(json.dumps(view, indent=2, default=str), encoding="utf-8")
+
+    parts = ["# Analyst write-ups\n\nOne per candidate: the analyst's evidence notes, then its draft card "
+             "(or its reason for dropping the candidate).\n"]
+    for c, t in good:
+        who = "Forensic Fundamental Analyst" if int(c["bucket"]) == 3 else "Catalyst & Swing Analyst"
+        parts.append(f"\n## {c['ticker']} ({c['direction']}, Bucket {c['bucket']}) — {who}\n{t}\n")
+    writeups = "".join(parts)
+    (work_dir / "analyst_writeups.md").write_text(writeups, encoding="utf-8")
+
+    rejected_lines = [f"{c['ticker']} (Bucket {c['bucket']}): write-up failed (the analyst pass failed twice), so it "
+                      "was not reviewed today." for c in failed]
+    rejected_lines += [f"{c['ticker']} (Bucket {c['bucket']}): not written up: over today's write-up cap "
+                       "(lower screen score)." for c in over]
+    open_file = work_dir / "open_picks_check.md"
+    open_file.write_text(check_text or "", encoding="utf-8")
+
+    async def repair_and_validate() -> tuple:
+        rep_args = ["repair-report", "--report", report_path, "--candidates", candidates_path]
+        for ln in rejected_lines:
+            rep_args += ["--rejected", ln]
+        if check_text:
+            rep_args += ["--open-picks-file", open_file]
+        _, notes_out, _ = await run_cli(rep_args, "Repair report (code-written levels, figure check, per-card cut)")
+        notes = json_tail(notes_out) or {}
+        if notes.get("dropped"):
+            log("Cards cut by the page's own checks:", [f"{d['ticker']} (B{d['bucket']})" for d in notes["dropped"]])
+        if notes.get("flagged"):
+            log("Figures flagged for the reader:", notes["flagged"])
+        rc, out, _ = await run_cli(["validate-report", "--report", report_path, "--candidates", candidates_path],
+                                   "Validate daily report against facts and invariants", check=False)
+        res = json_tail(out) or {"ok": False, "cards_checked": 0, "errors": ["validator printed nothing"]}
+        return rc == 0, res
+
+    critic = agent(
+        f"Follow the role spec in `{specs / 'risk-critic.md'}` exactly (read it first) and the standing rules in "
+        f"`{rules}`. You are the Stage 3 risk critic for {run_date}.",
+        schema={"type": "string"}, role="Risk Critic & Report Finalizer", type_name="self")
+    critic_prompt = (
+        f"Read the day's candidates JSON (only the written-up candidates, with the scorecard) at `{critic_json}` and "
+        f"the do_not_trade list in `{repo_root / 'config' / 'universe.yaml'}`. Falsify the analysts' work below and "
+        f"write the final brief to `{report_path}` in the spec's exact format, including `## Plain-English Summary`, "
+        "`## Prior-Day Recommendation Accuracy Review` (from `previous_day_accuracy`, including "
+        "`closed_since_last_brief`), `## Regime & Scorecard`, `## Investing Recommendations (Long)`, "
+        "`## Short Recommendations` and `## Rejected / Filtered Candidates`. Do not write the Ref Price / Entry Zone "
+        "lines: the program writes them. Return a short summary via finish.\n\n" + writeups
+    )
+    ok, res, critic_skipped = False, {}, False
+    try:
+        summary = await critic(critic_prompt)
+        log("Risk critic summary:", summary)
+        if report_path.exists():
+            ok, res = await repair_and_validate()
+            if not ok:
+                errs = "\n".join(f"- {e}" for e in res.get("errors", []))
+                log("Validator errors; asking the critic for one fix pass:", res.get("errors"))
+                await critic(f"The validator rejected `{report_path}`. Fix exactly these errors, rewrite the whole "
+                             f"brief to the same path, and return a short summary.\n\n# Validator errors to fix\n{errs}\n")
+                ok, res = await repair_and_validate()
+    except Exception as exc:
+        log(f"warning: risk critic failed: {exc}")
+
+    if not ok:
+        # No usable critic brief: publish the analysts' own cards, marked not reviewed (levels written by code).
+        longs, shorts, dropped = [], [], []
+        for c, t in good:
+            at = t.find("### [")
+            if at < 0:
+                m = re.search(r"^DROPPED:\s*(.+)$", t, re.MULTILINE)
+                dropped.append(f"- {c['ticker']} (Bucket {c['bucket']}): dropped by the analyst: "
+                               f"{m.group(1).strip() if m else 'no card written'}")
+                continue
+            card = re.sub(r"^#{1,2}\s.*$", "", t[at:], flags=re.MULTILINE).strip()
+            nl = card.find("\n")
+            card = (card[:nl] + "\n- **Review**: Not reviewed by the critic today: this is the analyst's card."
+                    + card[nl:]) if nl > 0 else card
+            (shorts if card.startswith("### [SHORT]") else longs).append(card)
+        if longs or shorts:
+            critic_skipped = True
+            report_path.write_text(
+                plain_page("The final review step did not finish today, so these cards are the analysts' write-ups, "
+                           "not reviewed by the critic. Their prices and levels are written by the program from the "
+                           "screen data, and they are recorded and graded as usual.", payload)
+                .replace("No Investing (Long) setups today.", "\n\n".join(longs) or "No Investing (Long) setups today.")
+                .replace("No Short setups today.", "\n\n".join(shorts) or "No Short setups today.")
+                + ("\n## Rejected / Filtered Candidates\n" + "\n".join(dropped) + "\n" if dropped else ""),
+                encoding="utf-8")
+            ok, res = await repair_and_validate()
+
+    if not ok:
+        await log_run("failed_checks", universe=universe_n, with_bars=with_bars_n, candidates=len(cands),
+                      grade_failed=grade_failed, note="; ".join(res.get("errors", []))[:500])
+        raise RuntimeError(f"Report failed validation: {res.get('errors')}")
+
+    cards = int(res.get("cards_checked") or 0)
+    if cards:
+        await run_cli(["record-ledger", "--report", report_path, "--candidates", candidates_path, "--date", run_date,
+                       "--model-id", MODEL_LABEL], "Record verified signals into SQLite ledger")
+    banner_args = ["--banner", "The critic review did not finish today: these are the analysts' cards, not reviewed."] \
+        if critic_skipped else []
+    await run_cli(["render-html", "--report", report_path, "--candidates", candidates_path, *banner_args],
+                  "Render graphic HTML web dashboard for daily report")
+    await run_cli(["mark-closes-reported", "--candidates", candidates_path, "--date", run_date],
+                  "Mark reported closes", check=False)
+    await log_run("brief" if cards else "all_rejected", universe=universe_n, with_bars=with_bars_n,
+                  candidates=len(cands), cards=cards, calls=len(written) + 1 + (1 if open_picks else 0),
+                  critic_skipped=critic_skipped, grade_failed=grade_failed)
+    await run_cli(["notify", "--report", report_path, *dry_run_args], "Dispatch daily mobile digest")
+    _, chk, _ = await run_cli(["selfcheck"], "Pipeline self-check", check=False)
+    log("Self-check:\n" + chk)
+    log(f"Daily scan complete: {report_path} ({cards} cards)")

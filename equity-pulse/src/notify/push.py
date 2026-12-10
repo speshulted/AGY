@@ -47,6 +47,14 @@ def format_mobile_digest(report_text: str, max_chars: int = 1800) -> str:
     return digest
 
 
+def _redact(text: str, secrets: list[str]) -> str:
+    """Remove bot tokens and webhook URLs from text that may be printed (fork Part B bug 7: the Telegram URL embeds
+    the token, and requests puts the URL in its error message)."""
+    for s in secrets:
+        text = text.replace(s, "***")
+    return re.sub(r"/bot[0-9]+:[A-Za-z0-9_-]+", "/bot***", text)
+
+
 def send_notifications(
     report_path: Path,
     dry_run: bool = False,
@@ -62,6 +70,9 @@ def send_notifications(
 
     sent: list[str] = []
     errors: list[str] = []
+    secrets = [s for s in (os.getenv("TELEGRAM_BOT_TOKEN", "").strip(), os.getenv("DISCORD_WEBHOOK_URL", "").strip(),
+                           os.getenv("SLACK_WEBHOOK_URL", "").strip(), os.getenv("SMTP_PASSWORD", "").strip(),
+                           os.getenv("SMTP_PASS", "").strip()) if s]  # SMTP_PASS is the name the login reads
 
     discord_url = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
     if discord_url:
@@ -70,7 +81,7 @@ def send_notifications(
             r.raise_for_status()
             sent.append("discord")
         except Exception as exc:
-            errors.append(f"discord: {exc}")
+            errors.append(f"discord: {_redact(str(exc), secrets)}")
 
     slack_url = os.getenv("SLACK_WEBHOOK_URL", "").strip()
     if slack_url:
@@ -79,7 +90,7 @@ def send_notifications(
             r.raise_for_status()
             sent.append("slack")
         except Exception as exc:
-            errors.append(f"slack: {exc}")
+            errors.append(f"slack: {_redact(str(exc), secrets)}")
 
     tg_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     tg_chat = os.getenv("TELEGRAM_CHAT_ID", "").strip()
@@ -90,7 +101,7 @@ def send_notifications(
             r.raise_for_status()
             sent.append("telegram")
         except Exception as exc:
-            errors.append(f"telegram: {exc}")
+            errors.append(f"telegram: {_redact(str(exc), secrets)}")
 
     smtp_host = os.getenv("SMTP_HOST", "").strip()
     smtp_to = os.getenv("SMTP_TO", "").strip()
@@ -111,6 +122,6 @@ def send_notifications(
                 server.send_message(msg)
             sent.append("smtp")
         except Exception as exc:
-            errors.append(f"smtp: {exc}")
+            errors.append(f"smtp: {_redact(str(exc), secrets)}")
 
     return {"dry_run": False, "sent": sent, "errors": errors, "digest": digest}
