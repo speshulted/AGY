@@ -15,7 +15,10 @@ import requests
 
 from src.config import get_sec_user_agent
 
-POSITIVE_8K_ITEMS = {"1.01", "2.02", "8.01"}
+# 2.02 (results of operations) is any earnings release, good or bad: it is an EARNINGS catalyst whose sign comes
+# from the price gap (screen side), never assumed positive (fork Part B bug 3, 2026-12-10).
+POSITIVE_8K_ITEMS = {"1.01", "8.01"}
+EARNINGS_8K_ITEMS = {"2.02"}
 # 1.03 bankruptcy, 2.04 debt acceleration, 3.02 unregistered share sale (dilution) and 4.01 auditor change were
 # NEUTRAL in Ted's set, so a filing pairing 1.01 with 3.02 read as POSITIVE (review of his code, 2026-12-10).
 NEGATIVE_8K_ITEMS = {"1.02", "1.03", "2.04", "2.06", "3.01", "3.02", "4.01", "4.02"}
@@ -70,7 +73,7 @@ class Form4Transaction:
 class EightKEvent:
     filing_date: str
     items: list[str]
-    sentiment: str  # "POSITIVE" | "NEGATIVE" | "MIXED" | "NEUTRAL"
+    sentiment: str  # "POSITIVE" | "NEGATIVE" | "MIXED" | "EARNINGS" | "NEUTRAL"
     filing_url: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -207,7 +210,9 @@ def parse_form4_xml(xml_text: str, filing_url: str = "") -> list[Form4Transactio
 
 
 def classify_8k_items(items: list[str]) -> str:
-    """Classify 8-K item codes into POSITIVE / NEGATIVE / MIXED / NEUTRAL."""
+    """Classify 8-K item codes into POSITIVE / NEGATIVE / MIXED / EARNINGS / NEUTRAL.
+
+    EARNINGS: an earnings release (2.02) with no other signed item; the screens sign it by the price gap."""
     normalized = {str(i).strip() for i in items if str(i).strip()}
     has_pos = bool(normalized & POSITIVE_8K_ITEMS)
     has_neg = bool(normalized & NEGATIVE_8K_ITEMS)
@@ -217,6 +222,8 @@ def classify_8k_items(items: list[str]) -> str:
         return "NEGATIVE"
     if has_pos:
         return "POSITIVE"
+    if normalized & EARNINGS_8K_ITEMS:
+        return "EARNINGS"
     return "NEUTRAL"
 
 
@@ -634,6 +641,10 @@ def forensic_applicability(
     return {"group": group, "altman_z": altman, "accrual": accrual, "runway": runway, "basis": basis}
 
 
+class SecAccessBlocked(RuntimeError):
+    """SEC EDGAR refused repeated requests this run; further calls fail fast."""
+
+
 class SecEdgarClient:
     """Rate-limited SEC EDGAR REST client (<= 8 req/sec)."""
 
@@ -653,16 +664,50 @@ class SecEdgarClient:
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": self.user_agent, "Accept-Encoding": "gzip, deflate"})
         self._cik_map: dict[str, int] | None = None
+        self._consecutive_403 = 0
+        self._blocked = False
+
+    # Fork Part B bug 4: a 429 / 503 got no pause and the loop kept firing (which can lengthen an SEC block), and one
+    # error in the ticker map ended the whole ingest. Now: one retry after a pause on 429 / 503 (honouring
+    # Retry-After up to 30 s), and after MAX_403 refusals in a row every later SEC call fails fast.
+    RETRY_STATUSES = (429, 503)
+    RETRY_PAUSE_SEC = 5.0
+    MAX_403 = 3
 
     def _get(self, url: str) -> requests.Response:
-        self.limiter.acquire()
-        resp = self.session.get(url, timeout=self.timeout)
+        if self._blocked:
+            raise SecAccessBlocked("SEC calls stopped for this run after repeated 403 responses")
+        for attempt in (1, 2):
+            self.limiter.acquire()
+            resp = self.session.get(url, timeout=self.timeout)
+            if resp.status_code in self.RETRY_STATUSES and attempt == 1:
+                try:
+                    pause = min(float(resp.headers.get("Retry-After") or self.RETRY_PAUSE_SEC), 30.0)
+                except ValueError:
+                    pause = self.RETRY_PAUSE_SEC
+                time.sleep(pause)
+                continue
+            if resp.status_code == 403:
+                self._consecutive_403 += 1
+                if self._consecutive_403 >= self.MAX_403:
+                    self._blocked = True
+                    print(f"warning: SEC EDGAR refused {self._consecutive_403} requests in a row (403); stopping SEC "
+                          f"calls for this run. Check SEC_USER_AGENT ({self.user_agent!r}).", file=sys.stderr)
+            else:
+                self._consecutive_403 = 0
+            resp.raise_for_status()
+            return resp
         resp.raise_for_status()
         return resp
 
     def get_ticker_cik_map(self) -> dict[str, int]:
         if self._cik_map is None:
-            data = self._get(self.TICKERS_URL).json()
+            try:
+                data = self._get(self.TICKERS_URL).json()
+            except Exception as exc:  # an SEC hiccup must not end the whole ingest
+                print(f"warning: SEC ticker map not loaded ({type(exc).__name__}: {exc}); "
+                      "SEC filings are unavailable for this run", file=sys.stderr)
+                return {}  # not cached: a later call retries
             self._cik_map = {
                 str(entry["ticker"]).upper(): int(entry["cik_str"])
                 for entry in data.values()

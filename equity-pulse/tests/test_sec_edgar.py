@@ -67,7 +67,9 @@ def test_parse_form4_xml_open_market_and_10b5_1() -> None:
 def test_classify_8k_items() -> None:
     assert classify_8k_items(["1.01", "8.01"]) == "POSITIVE"
     assert classify_8k_items(["4.02"]) == "NEGATIVE"
-    assert classify_8k_items(["2.02", "2.06"]) == "MIXED"
+    assert classify_8k_items(["2.02", "2.06"]) == "NEGATIVE"  # earnings with an impairment
+    assert classify_8k_items(["2.02", "1.01", "2.06"]) == "MIXED"
+    assert classify_8k_items(["2.02", "9.01"]) == "EARNINGS"  # signed later by the price gap
     assert classify_8k_items(["9.01"]) == "NEUTRAL"
 
 

@@ -58,6 +58,7 @@ full_scan:
   max_pass2_enrich: 200             # Pass-1 qualifiers enriched (Yahoo, SEC EDGAR, Finnhub, options); was 120
   fundamental_prescreen_slots: 40   # of those, kept for fast revenue growers with no price trigger (SEC frames)
   pass2_time_budget_sec: 900        # enrichment stops here, dropping the lowest-ranked tickers; ingest's own limit is 35 min
+  cache_keep_days: 45               # market_cache.db run dates older than this are deleted at the start of ingest
 
 # Honest grading: next-open fill, gap-aware stop/target, cost tiered by dollar volume, total-return prices,
 # judged against holding the benchmark (shorts also on whether they fell more than it)

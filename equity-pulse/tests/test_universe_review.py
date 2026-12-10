@@ -17,7 +17,7 @@ def test_dilution_bankruptcy_and_auditor_8ks_are_not_good_news() -> None:
     assert classify_8k_items(["1.01", "2.01", "3.02"]) == "MIXED"  # a deal plus an unregistered share sale
     for item in ("1.03", "2.04", "4.01"):
         assert classify_8k_items([item]) == "NEGATIVE"
-    assert classify_8k_items(["2.02"]) == "POSITIVE"  # unchanged here; its sign is a separate open item
+    assert classify_8k_items(["2.02"]) == "EARNINGS"  # signed by the price gap in the screen
 
 
 def test_value_base_setups_rank_by_strength_not_alphabet() -> None:

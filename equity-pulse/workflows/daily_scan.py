@@ -15,6 +15,7 @@ Strictly research-only: nothing here places or routes an order.
 import asyncio
 import datetime as dt
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -36,9 +37,16 @@ max_writeups = int(args.get("max_writeups") or 18)
 analyst_concurrency = int(args.get("analyst_concurrency") or 6)
 MODEL_LABEL = "antigravity-workflow"
 
-data_dir = repo_root / "data"
+# Optional sandbox folders (smoke tests): every CLI call inherits EP_DATA_DIR / EP_REPORTS_DIR, so the real ledger,
+# candidates and reports are never touched.
+if args.get("data_dir"):
+    os.environ["EP_DATA_DIR"] = str(args["data_dir"])
+if args.get("reports_dir"):
+    os.environ["EP_REPORTS_DIR"] = str(args["reports_dir"])
+data_dir = Path(os.environ.get("EP_DATA_DIR") or repo_root / "data")
+reports_dir = Path(os.environ.get("EP_REPORTS_DIR") or repo_root / "reports")
 candidates_path = data_dir / f"candidates_{run_date}.json"
-report_path = repo_root / "reports" / f"{run_date}.md"
+report_path = reports_dir / f"{run_date}.md"
 work_dir = data_dir / "work" / run_date
 work_dir.mkdir(parents=True, exist_ok=True)
 specs = repo_root / ".agents" / "agents"

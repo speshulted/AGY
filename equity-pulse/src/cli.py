@@ -15,7 +15,7 @@ from typing import Any
 import yaml
 
 from src.config import CONFIG_PATH, DATA_DIR, REPORTS_DIR, load_env, load_universe_config
-from src.ingest.finra_short import fetch_recent_finra_regsho, summarize_short_trends
+from src.ingest.finra_short import fetch_recent_finra_regsho, fetch_recent_sec_ftd, summarize_short_trends
 from src.ingest.macro_earnings import (
     earnings_reaction,
     fetch_eps_revision,
@@ -184,8 +184,15 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     sec_client = SecEdgarClient()
     cache = MarketCacheStore()
 
+    # Cache retention (fork Part B bug 6): run dates older than cache_keep_days are deleted before today's ingest.
+    keep_days = int(_full_scan_setting("cache_keep_days", 45))
+    pruned = cache.prune(keep_days, today=as_of) if keep_days > 0 else 0
+
+    feeds: dict[str, Any] = {"cache_rows_pruned": pruned}
     finra_days = 5 if args.smoke else 20
-    finra_maps = fetch_recent_finra_regsho(as_of, lookback_trading_days=finra_days)
+    finra_maps = fetch_recent_finra_regsho(as_of, lookback_trading_days=finra_days, report=feeds)
+    # SEC fails-to-deliver (fork Part B bug 2): feeds ftd_spike, which the bucket 2 squeeze long requires
+    ftd_map = fetch_recent_sec_ftd(as_of, periods=1 if args.smoke else 2, report=feeds)
 
     mode = "smoke" if args.smoke else ("custom" if args.tickers else "full_us_twopass")
     total_directory_size = 0
@@ -330,7 +337,8 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             # baby-shelf readings can say the float is an estimate.
             snap.float_shares = float(sec_fund["shares_outstanding"])
             snap.float_estimated = True
-        short_summary = summarize_short_trends(finra_maps, sym, float_shares=snap.float_shares)
+        short_summary = summarize_short_trends(finra_maps, sym, ftd_records=ftd_map.get(sym),
+                                               float_shares=snap.float_shares)
         earnings_sig = merge_yahoo_earnings_date(
             fetch_finnhub_earnings_signal(sym, as_of, calendar=calendar), snap.days_to_earnings, as_of)
         if yahoo_ok:
@@ -394,6 +402,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
                 "ingested_tickers": ingested,
                 "iwm_as_of": iwm_snap.as_of if iwm_snap else None,
                 "options_flow_loaded": options_loaded,
+                "feeds": feeds,
                 "macro": macro.to_dict(),
             },
             indent=2,

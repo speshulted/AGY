@@ -7,6 +7,7 @@ from typing import Any
 from src.config import UniverseConfig
 from src.ingest.options_flow import build_options_playbook
 from src.screener.context import candidate_context
+from src.screener.levels import build_levels
 
 
 def _num2(x: float | None) -> str:
@@ -14,26 +15,11 @@ def _num2(x: float | None) -> str:
     return f"{x:.2f}" if x is not None else "N/A"
 
 
-def _build_swing_levels(direction: str, close: float, atr14: float | None, min_rr: float = 2.0) -> dict[str, float]:
+def _build_swing_levels(direction: str, close: float, atr14: float | None, min_rr: float = 2.0,
+                        market: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Bucket 2 levels: risk 2 ATR (floor 5% of price, cap 15%), structure-anchored target (levels.py)."""
     atr = atr14 if atr14 and atr14 > 0 else max(close * 0.035, 0.15)
-    risk = max(2.0 * atr, close * 0.05)
-    reward = risk * max(min_rr, 2.5)
-    if direction == "LONG":
-        stop = round(max(0.01, close - risk), 2)
-        target = round(close + reward, 2)
-        rr = round((target - close) / max(close - stop, 0.01), 2)
-    else:
-        stop = round(close + risk, 2)
-        target = round(max(0.01, close - reward), 2)
-        rr = round((close - target) / max(stop - close, 0.01), 2)
-    return {
-        "ref_price": round(close, 2),
-        "entry_low": round(close * 0.985, 2),
-        "entry_high": round(close * 1.015, 2),
-        "stop_price": stop,
-        "target_price": target,
-        "reward_risk_ratio": rr,
-    }
+    return build_levels(direction, close, max(2.0 * atr, close * 0.05), 2, market, min_rr, entry_band=0.015)
 
 
 def score_bucket_2(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str, Any]]:
@@ -127,39 +113,40 @@ def score_bucket_2(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
         if options_flow.get("unusual_put_flow"):
             long_warnings.append("BEARISH OPTIONS FLOW DIVERGENCE: Elevated put volume vs OI.")
 
-        levels = _build_swing_levels("LONG", close, market.get("atr14"), cfg.min_reward_risk_ratio)
-        playbook = build_options_playbook(
-            "LONG",
-            "2-8w",
-            levels["ref_price"],
-            levels["entry_low"],
-            levels["entry_high"],
-            levels["stop_price"],
-            levels["target_price"],
-            options_flow,
-        )
-        candidates.append(
-            {
-                "ticker": ticker,
-                "bucket": 2,
-                "horizon": "2-8w",
-                "direction": "LONG",
-                "score": round(score, 2),
-                "market_cap": mcap,
-                "rvol_20d": round(market.get("rvol_20d") or 0.0, 2),
-                "is_micro_cap": is_micro_cap,
-                "days_to_earnings": days_to_earnings,
-                "reasons": reasons,
-                "warnings": long_warnings,
-                "sec_urls": sec.get("sec_urls", []),
-                "metrics": market,
-                "short_interest": short_info,
-                "options_flow": options_flow,
-                "options_playbook": playbook,
-                **ctx,
-                **levels,
-            }
-        )
+        levels = _build_swing_levels("LONG", close, market.get("atr14"), cfg.min_reward_risk_ratio, market=market)
+        if levels is not None:  # None: no reachable structure-anchored target at the minimum R:R
+            playbook = build_options_playbook(
+                "LONG",
+                "2-8w",
+                levels["ref_price"],
+                levels["entry_low"],
+                levels["entry_high"],
+                levels["stop_price"],
+                levels["target_price"],
+                options_flow,
+            )
+            candidates.append(
+                {
+                    "ticker": ticker,
+                    "bucket": 2,
+                    "horizon": "2-8w",
+                    "direction": "LONG",
+                    "score": round(score, 2),
+                    "market_cap": mcap,
+                    "rvol_20d": round(market.get("rvol_20d") or 0.0, 2),
+                    "is_micro_cap": is_micro_cap,
+                    "days_to_earnings": days_to_earnings,
+                    "reasons": reasons,
+                    "warnings": long_warnings,
+                    "sec_urls": sec.get("sec_urls", []),
+                    "metrics": market,
+                    "short_interest": short_info,
+                    "options_flow": options_flow,
+                    "options_playbook": playbook,
+                    **ctx,
+                    **levels,
+                }
+            )
 
     # --- SHORT: Insider Distribution + Trend Roll OR Unusual Bearish Options Flow ---
     officer_sales = [
@@ -205,38 +192,39 @@ def score_bucket_2(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
         if options_flow.get("unusual_call_flow"):
             short_warnings.append("BULLISH CALL FLOW SQUEEZE RISK: Elevated call volume vs OI.")
 
-        levels = _build_swing_levels("SHORT", close, market.get("atr14"), cfg.min_reward_risk_ratio)
-        playbook = build_options_playbook(
-            "SHORT",
-            "2-8w",
-            levels["ref_price"],
-            levels["entry_low"],
-            levels["entry_high"],
-            levels["stop_price"],
-            levels["target_price"],
-            options_flow,
-        )
-        candidates.append(
-            {
-                "ticker": ticker,
-                "bucket": 2,
-                "horizon": "2-8w",
-                "direction": "SHORT",
-                "score": round(score, 2),
-                "market_cap": mcap,
-                "rvol_20d": round(market.get("rvol_20d") or 0.0, 2),
-                "is_micro_cap": is_micro_cap,
-                "days_to_earnings": days_to_earnings,
-                "reasons": reasons,
-                "warnings": short_warnings,
-                "sec_urls": sec.get("sec_urls", []),
-                "metrics": market,
-                "short_interest": short_info,
-                "options_flow": options_flow,
-                "options_playbook": playbook,
-                **ctx,
-                **levels,
-            }
-        )
+        levels = _build_swing_levels("SHORT", close, market.get("atr14"), cfg.min_reward_risk_ratio, market=market)
+        if levels is not None:  # None: no reachable structure-anchored target at the minimum R:R
+            playbook = build_options_playbook(
+                "SHORT",
+                "2-8w",
+                levels["ref_price"],
+                levels["entry_low"],
+                levels["entry_high"],
+                levels["stop_price"],
+                levels["target_price"],
+                options_flow,
+            )
+            candidates.append(
+                {
+                    "ticker": ticker,
+                    "bucket": 2,
+                    "horizon": "2-8w",
+                    "direction": "SHORT",
+                    "score": round(score, 2),
+                    "market_cap": mcap,
+                    "rvol_20d": round(market.get("rvol_20d") or 0.0, 2),
+                    "is_micro_cap": is_micro_cap,
+                    "days_to_earnings": days_to_earnings,
+                    "reasons": reasons,
+                    "warnings": short_warnings,
+                    "sec_urls": sec.get("sec_urls", []),
+                    "metrics": market,
+                    "short_interest": short_info,
+                    "options_flow": options_flow,
+                    "options_playbook": playbook,
+                    **ctx,
+                    **levels,
+                }
+            )
 
     return candidates

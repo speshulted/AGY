@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import io
+import sys
 import json
 import sqlite3
 from dataclasses import asdict, dataclass
@@ -211,12 +212,25 @@ def compute_ohlcv_metrics(
     )
 
 
+_STOOQ_DISABLED = False
+
+
 def fetch_stooq_ohlcv(ticker: str, timeout: float = 15.0) -> pd.DataFrame:
-    """Fallback daily OHLCV loader via Stooq CSV endpoint."""
+    """Fallback daily OHLCV loader via Stooq CSV endpoint.
+
+    Stooq now often answers with a JavaScript browser-check page instead of CSV (fork Part B bug 7). That page is an
+    anti-bot gate and is never worked around: the fallback warns once and stays off for the rest of the run."""
+    global _STOOQ_DISABLED
+    if _STOOQ_DISABLED:
+        return pd.DataFrame()
     url = f"https://stooq.com/q/d/l/?s={ticker.lower()}.us&i=d"
     resp = requests.get(url, timeout=timeout)
     resp.raise_for_status()
     if "Date,Open,High,Low,Close,Volume" not in resp.text:
+        if "<html" in resp.text[:2000].lower() or "<script" in resp.text[:2000].lower():
+            _STOOQ_DISABLED = True
+            print("warning: Stooq returned a browser-check page instead of prices; the Stooq fallback is off "
+                  "for this run", file=sys.stderr)
         return pd.DataFrame()
     df = pd.read_csv(io.StringIO(resp.text), parse_dates=["Date"]).set_index("Date").sort_index()
     return df.tail(260)
@@ -395,6 +409,20 @@ class MarketCacheStore:
                 (run_date, ticker.upper(), json.dumps(payload), now),
             )
             conn.commit()
+
+    def prune(self, keep_days: int, today: dt.date | None = None) -> int:
+        """Delete snapshot rows for run dates older than `keep_days` calendar days (fork Part B bug 6: the cache grew
+        about 1.9 MB per run day with nothing deleting it). Returns the rows removed; VACUUMs when any were."""
+        cutoff = ((today or dt.date.today()) - dt.timedelta(days=keep_days)).isoformat()
+        with self._connect() as conn:
+            n = conn.execute("DELETE FROM daily_snapshots WHERE run_date < ?", (cutoff,)).rowcount
+        if n:
+            conn = sqlite3.connect(self.db_path)
+            try:
+                conn.execute("VACUUM")
+            finally:
+                conn.close()
+        return int(n or 0)
 
     def load_records(self, run_date: str) -> dict[str, dict[str, Any]]:
         with self._connect() as conn:

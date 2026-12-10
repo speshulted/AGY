@@ -160,7 +160,7 @@ def test_sec_profile_reports_form4_coverage_and_sic() -> None:
     assert prof["form4_filings_in_window"] == 3 and prof["form4_filings_parsed"] == 1
     assert "1 could not be read" in prof["form4_status"] and "were not read (cap 2)" in prof["form4_status"]
     assert prof["fundamentals_status"] == "ok"
-    assert prof["eight_k_events"][0]["sentiment"] == "POSITIVE"
+    assert prof["eight_k_events"][0]["sentiment"] == "EARNINGS"
 
 
 def test_sec_submissions_failure_marks_unknown_without_stopping_ingest() -> None:

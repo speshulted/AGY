@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import datetime as dt
+import io
 import sys
+import zipfile
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -12,6 +14,8 @@ import requests
 from src.config import get_sec_user_agent
 
 FINRA_REGSHO_URL = "https://cdn.finra.org/equity/regsho/daily/CNMSshvol{yyyymmdd}.txt"
+# SEC fails-to-deliver files, published twice a month: "a" = days 1-15, "b" = day 16 to month end.
+SEC_FTD_URL = "https://www.sec.gov/files/data/fails-deliver-data/cnsfails{yyyymm}{half}.zip"
 
 
 @dataclass
@@ -95,8 +99,8 @@ def parse_sec_ftd_text(text: str) -> dict[str, list[FtdRecord]]:
         cusip = parts[1].strip()
         symbol = parts[2].strip().upper()
         try:
-            qty = int(parts[3].strip())
-            price = float(parts[5].strip())
+            qty = int(round(float(parts[3].strip())))
+            price = float(parts[5].strip() or 0.0)
         except ValueError:
             continue
         rec = FtdRecord(
@@ -155,15 +159,23 @@ def fetch_recent_finra_regsho(
     as_of: dt.date,
     lookback_trading_days: int = 20,
     timeout: float = 15.0,
+    report: dict[str, Any] | None = None,
 ) -> list[dict[str, FinraShortRecord]]:
-    """Fetch up to `lookback_trading_days` of FINRA Reg SHO daily files (newest first)."""
+    """Fetch up to `lookback_trading_days` of FINRA Reg SHO daily files (newest first).
+
+    Failures are counted, never swallowed (fork Part B bug 5): `report` (when given) gets `finra_days_loaded`,
+    `finra_days_missing` (no file: a holiday or not yet published), `finra_days_failed` (network error, server
+    error or an unreadable file) and up to 3 `finra_errors`; a warning is printed when any day failed or none loaded.
+    """
     session = requests.Session()
-    session.headers.update({"User-Agent": get_sec_user_agent()})
+    session.headers.update({"User-Agent": get_sec_user_agent(warn=False)})
 
     daily_maps: list[dict[str, FinraShortRecord]] = []
     cursor = as_of
     attempts = 0
     max_calendar_days = lookback_trading_days * 2 + 10
+    missing = failed = 0
+    errors: list[str] = []
 
     while len(daily_maps) < lookback_trading_days and attempts < max_calendar_days:
         attempts += 1
@@ -175,8 +187,79 @@ def fetch_recent_finra_regsho(
                     parsed = parse_finra_regsho_text(resp.text)
                     if parsed:
                         daily_maps.append(parsed)
-            except Exception:
-                pass
+                    else:
+                        failed += 1
+                        errors.append(f"{cursor}: file had no rows")
+                elif resp.status_code in (403, 404):
+                    missing += 1  # FINRA answers 403/404 for a day with no file (holiday, not yet published)
+                else:
+                    failed += 1
+                    errors.append(f"{cursor}: HTTP {resp.status_code}")
+            except Exception as exc:
+                failed += 1
+                errors.append(f"{cursor}: {type(exc).__name__}")
         cursor -= dt.timedelta(days=1)
 
+    if report is not None:
+        report.update({"finra_days_loaded": len(daily_maps), "finra_days_missing": missing,
+                       "finra_days_failed": failed, "finra_errors": errors[:3]})
+    if failed or not daily_maps:
+        print(f"warning: FINRA short volume: {len(daily_maps)} days loaded, {failed} failed, {missing} missing"
+              + (f" ({'; '.join(errors[:3])})" if errors else ""), file=sys.stderr)
     return daily_maps
+
+
+def _ftd_periods(as_of: dt.date, count: int) -> list[tuple[str, str]]:
+    """The `count` most recent half-month periods that could be published by `as_of`, newest first. The SEC posts a
+    half-month file roughly two weeks after it ends, so the search starts one half-month back."""
+    y, m, half = as_of.year, as_of.month, "b" if as_of.day > 15 else "a"
+    out: list[tuple[str, str]] = []
+    for _ in range(count + 2):  # +2: today's period and the one before are usually not out yet
+        out.append((f"{y:04d}{m:02d}", half))
+        if half == "b":
+            half = "a"
+        else:
+            half = "b"
+            m -= 1
+            if m == 0:
+                y, m = y - 1, 12
+    return out[1:]
+
+
+def fetch_recent_sec_ftd(
+    as_of: dt.date,
+    periods: int = 2,
+    timeout: float = 30.0,
+    report: dict[str, Any] | None = None,
+) -> dict[str, list[FtdRecord]]:
+    """Download the newest `periods` SEC fails-to-deliver files and merge them by symbol (fork Part B bug 2: the
+    parser had no caller, so `ftd_spike` was always False and the bucket 2 squeeze long could never fire)."""
+    session = requests.Session()
+    session.headers.update({"User-Agent": get_sec_user_agent(warn=False)})
+    merged: dict[str, list[FtdRecord]] = {}
+    loaded: list[str] = []
+    errors: list[str] = []
+    for yyyymm, half in _ftd_periods(as_of, periods):
+        if len(loaded) >= periods:
+            break
+        url = SEC_FTD_URL.format(yyyymm=yyyymm, half=half)
+        try:
+            resp = session.get(url, timeout=timeout)
+            if resp.status_code == 404:
+                continue  # not published yet
+            if resp.status_code != 200:
+                errors.append(f"{yyyymm}{half}: HTTP {resp.status_code}")
+                continue
+            with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                text = zf.read(zf.namelist()[0]).decode("latin-1", errors="replace")
+            for sym, recs in parse_sec_ftd_text(text).items():
+                merged.setdefault(sym, []).extend(recs)
+            loaded.append(f"{yyyymm}{half}")
+        except Exception as exc:
+            errors.append(f"{yyyymm}{half}: {type(exc).__name__}")
+    if report is not None:
+        report.update({"ftd_periods_loaded": loaded, "ftd_errors": errors[:3], "ftd_symbols": len(merged)})
+    if not loaded:
+        print("warning: SEC fails-to-deliver: no file loaded" + (f" ({'; '.join(errors[:3])})" if errors else ""),
+              file=sys.stderr)
+    return merged

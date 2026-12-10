@@ -139,8 +139,20 @@ def load_universe_config(config_path: Path = CONFIG_PATH) -> UniverseConfig:
     )
 
 
-def get_sec_user_agent() -> str:
-    """Return SEC_USER_AGENT from environment with a clear fallback."""
+FALLBACK_SEC_USER_AGENT = "EquityPulseResearch/0.1 (contact@example.com)"
+
+
+def get_sec_user_agent(warn: bool = True) -> str:
+    """Return SEC_USER_AGENT from the environment. The placeholder fallback is loud (fork Part B bug 4): the SEC
+    asks for a real contact and may block a placeholder, so a missing .env must never pass silently."""
     load_env()
     ua = os.getenv("SEC_USER_AGENT", "").strip()
-    return ua or "EquityPulseResearch/0.1 (contact@example.com)"
+    if ua:
+        return ua
+    if warn:
+        import sys
+
+        print("warning: SEC_USER_AGENT is not set (.env missing?); using the placeholder "
+              "'EquityPulseResearch/0.1 (contact@example.com)'. Set SEC_USER_AGENT='Name email@domain' in .env.",
+              file=sys.stderr)
+    return FALLBACK_SEC_USER_AGENT
