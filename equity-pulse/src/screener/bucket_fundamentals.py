@@ -6,6 +6,7 @@ from typing import Any
 
 from src.config import UniverseConfig
 from src.ingest.options_flow import build_options_playbook
+from src.screener.context import candidate_context
 
 
 def _build_fundamental_levels(direction: str, close: float, min_rr: float = 2.0) -> dict[str, float]:
@@ -36,6 +37,7 @@ def score_bucket_3(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
     fund = sec.get("fundamentals", {})
     dilution = sec.get("dilution", {})
     options_flow = record.get("options_flow") or {}
+    ctx = candidate_context(record)
 
     ticker = str(record["ticker"]).upper()
     close = market.get("close")
@@ -164,29 +166,50 @@ def score_bucket_3(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
                 "metrics": market,
                 "options_flow": options_flow,
                 "options_playbook": playbook,
+                **ctx,
                 **levels,
             }
         )
 
     # --- SHORT: Forensic Red Flags ---
-    high_accruals = bool(accrual_ratio is not None and accrual_ratio > 0.08)
-    runway_dilution = bool(
-        runway_q is not None and runway_q < 4.0 and dilution.get("has_active_shelf_90d")
-    )
-    distress = bool(altman_z is not None and altman_z < 1.8)
+    # Each flag fires only where it fits the company's sector (sec_edgar.forensic_applicability: no Altman Z,
+    # accrual or runway flag for banks and insurers; no Altman Z for REITs; no Altman Z or accrual flag for
+    # pre-revenue drug developers). A flag that tripped but does not apply is listed in forensic_flags, never hidden.
+    applies = ctx["forensic_applicability"]
+    raw_flags = {
+        "accrual": bool(accrual_ratio is not None and accrual_ratio > 0.08),
+        "runway": bool(runway_q is not None and runway_q < 4.0 and dilution.get("has_active_shelf_90d")),
+        "altman_z": bool(altman_z is not None and altman_z < 1.8),
+    }
+    forensic_flags = [
+        {"flag": name, "tripped": tripped, "applies": bool(applies[name]),
+         "value": {"accrual": accrual_ratio, "runway": runway_q, "altman_z": altman_z}[name],
+         "threshold": {"accrual": "> 0.08", "runway": "< 4 quarters with an active shelf", "altman_z": "< 1.8"}[name]}
+        for name, tripped in raw_flags.items()
+    ]
+    high_accruals = raw_flags["accrual"] and applies["accrual"]
+    runway_dilution = raw_flags["runway"] and applies["runway"]
+    distress = raw_flags["altman_z"] and applies["altman_z"]
+    not_applied = [f["flag"] for f in forensic_flags if f["tripped"] and not f["applies"]]
 
     if high_accruals or runway_dilution or distress:
         score = 65.0
         reasons = []
         warnings: list[str] = []
+        if not_applied:
+            warnings.append(
+                f"Not counted for this sector ({applies['group']}, {applies['basis']}): {', '.join(not_applied)} flag."
+            )
 
         if high_accruals:
             score += 15.0
             reasons.append(f"Accrual divergence: (NI - OCF)/Assets = {accrual_ratio * 100:.1f}% (>8%)")
         if runway_dilution:
             score += 15.0
+            liquid = fund.get("liquid_assets")
             reasons.append(
                 f"Cash runway {runway_q:.1f} quarters (<4q) with active shelf ({', '.join(dilution.get('recent_forms', []))})"
+                + (f"; cash and short-term investments ${liquid:,.0f}" if liquid is not None else "")
             )
         if distress:
             score += 12.0
@@ -240,6 +263,8 @@ def score_bucket_3(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
                 "metrics": market,
                 "options_flow": options_flow,
                 "options_playbook": playbook,
+                **ctx,
+                "forensic_flags": forensic_flags,
                 **levels,
             }
         )

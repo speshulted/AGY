@@ -1,7 +1,9 @@
 """Hermetic tests for deterministic report fact-validator and mobile digest notifier."""
 
+import dataclasses
 from pathlib import Path
 
+from src.config import load_universe_config
 from src.notify.push import format_mobile_digest, send_notifications
 from src.validate import validate_report_text
 
@@ -57,7 +59,8 @@ def test_validator_rejects_blocklisted_ticker_bad_rr_and_hallucinated_price() ->
 - **Ref Price**: $99.00
 - **Entry Zone**: $24.75 - $25.25 | **Stop Price**: $24.00 | **Target Price**: $26.00
 """
-    res = validate_report_text(bad_report, CANDIDATES)
+    cfg = dataclasses.replace(load_universe_config(), do_not_trade={"GOOGL"})
+    res = validate_report_text(bad_report, CANDIDATES, cfg=cfg)
     assert res.ok is False
     joined = "\n".join(res.errors)
     assert "do_not_trade" in joined

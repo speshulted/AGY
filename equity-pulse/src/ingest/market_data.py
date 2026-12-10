@@ -9,6 +9,7 @@ import sqlite3
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
@@ -48,9 +49,37 @@ class MarketSnapshot:
     has_lower_high_under_sma50: bool = False
     stabilizing_rs: bool = False
     failed_earnings_reaction: bool = False
+    # Added 2026-12-03 (review items 10, 15)
+    float_estimated: bool = False          # float_shares is SEC shares outstanding (Yahoo float missing), so too high
+    dropped_in_progress_bar: bool = False  # run was mid-session: today's unfinished bar dropped, last close used
+    sector: str | None = None              # Yahoo sector / industry from the same .info read (forensic applicability)
+    industry: str | None = None
+    recent_ohlc: list[dict[str, Any]] | None = None  # last 15 completed sessions, oldest first (earnings reaction)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+NY = ZoneInfo("America/New_York")
+SESSION_OPEN = dt.time(9, 30)
+SESSION_CLOSE = dt.time(16, 0)
+
+
+def drop_in_progress_bar(df: pd.DataFrame, now: dt.datetime | None = None) -> tuple[pd.DataFrame, bool]:
+    """Drop today's bar when the run happens during the session (09:30-16:00 New York time on a weekday): yfinance then
+    returns the unfinished day, whose volume is partial and whose 'close' is a mid-day price. The screen then works
+    on the last completed session. A holiday has no bar for today, so nothing is dropped. An early-close day
+    (13:00) still drops the bar until 16:00: conservative, it only delays that day's data to the next run."""
+    if df is None or df.empty:
+        return df, False
+    now_et = (now or dt.datetime.now(dt.timezone.utc)).astimezone(NY)
+    if now_et.weekday() >= 5 or not (SESSION_OPEN <= now_et.time() < SESSION_CLOSE):
+        return df, False
+    last = df.index[-1]
+    last_date = last.date() if hasattr(last, "date") else dt.date.fromisoformat(str(last)[:10])
+    if last_date == now_et.date():
+        return df.iloc[:-1], True
+    return df, False
 
 
 def compute_ohlcv_metrics(
@@ -136,6 +165,14 @@ def compute_ohlcv_metrics(
 
     as_of_idx = frame.index[-1]
     as_of_str = as_of_idx.strftime("%Y-%m-%d") if hasattr(as_of_idx, "strftime") else str(as_of_idx)[:10]
+    recent_ohlc = [
+        {
+            "date": idx.strftime("%Y-%m-%d") if hasattr(idx, "strftime") else str(idx)[:10],
+            "open": round(float(o), 4),
+            "close": round(float(c), 4),
+        }
+        for idx, o, c in zip(frame.index[-15:], open_s.tail(15), close_s.tail(15))
+    ]
 
     info = meta or {}
     return MarketSnapshot(
@@ -169,6 +206,8 @@ def compute_ohlcv_metrics(
         has_lower_high_under_sma50=has_lower_high_under_sma50,
         stabilizing_rs=stabilizing_rs,
         failed_earnings_reaction=bool(info.get("failed_earnings_reaction", False)),
+        dropped_in_progress_bar=bool(info.get("dropped_in_progress_bar", False)),
+        recent_ohlc=recent_ohlc,
     )
 
 
@@ -204,8 +243,10 @@ def fetch_bulk_ohlcv_snapshots(
     chunk_size: int = 150,
     use_stooq_fallback: bool = False,
     chunk_pause_sec: float = 1.2,
+    now: dt.datetime | None = None,
 ) -> dict[str, MarketSnapshot]:
-    """Pass-1 bulk OHLCV fetcher: chunks tickers through yf.download with polite pacing."""
+    """Pass-1 bulk OHLCV fetcher: chunks tickers through yf.download with polite pacing. A run during the session
+    screens on the last completed session (drop_in_progress_bar); `now` is for tests."""
     import time
     import yfinance as yf
 
@@ -252,7 +293,8 @@ def fetch_bulk_ohlcv_snapshots(
                 except Exception:
                     df = pd.DataFrame()
 
-            meta = {"exchange": exch_lookup.get(sym, ""), "quote_type": "EQUITY"}
+            df, dropped = drop_in_progress_bar(df, now)
+            meta = {"exchange": exch_lookup.get(sym, ""), "quote_type": "EQUITY", "dropped_in_progress_bar": dropped}
             snap = compute_ohlcv_metrics(sym, df, meta=meta)
             if snap is not None:
                 snapshots[sym] = snap
@@ -281,6 +323,8 @@ def enrich_snapshot_metadata(
             snap.exchange = str(info.get("exchange")).upper()
         if info.get("quoteType"):
             snap.quote_type = str(info.get("quoteType")).upper()
+        snap.sector = info.get("sector") or snap.sector
+        snap.industry = info.get("industry") or snap.industry
         cal = tk.calendar
         if isinstance(cal, dict) and cal.get("Earnings Date"):
             ed = cal["Earnings Date"][0]

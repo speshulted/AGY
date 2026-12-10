@@ -23,10 +23,12 @@ def _make_chain(calls: list[dict], puts: list[dict]) -> tuple[pd.DataFrame, pd.D
 
 
 def test_select_target_expirations_prefers_5_to_60_dte() -> None:
+    # Local change (2026-12-03): the second pick is the nearest expiry 30+ days out, so 2-8 week ideas get an
+    # option that can outlast them (Ted's version took the next weekly, 2026-12-18).
     as_of = dt.date(2026, 12, 1)
     exps = ["2026-12-02", "2026-12-11", "2026-12-18", "2027-01-15", "2027-06-18"]
     chosen = select_target_expirations(exps, as_of=as_of, max_expirations=2)
-    assert chosen == ["2026-12-11", "2026-12-18"]
+    assert chosen == ["2026-12-11", "2027-01-15"]
 
 
 def test_summarize_options_chains_bullish_and_bearish_flow() -> None:

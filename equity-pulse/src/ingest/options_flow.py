@@ -27,6 +27,9 @@ class OptionsFlowSummary:
     atm_iv: float | None = None
     iv_skew: float | None = None
     avg_atm_spread_pct: float | None = None
+    # False when no contract had a live bid (e.g. pulled before the open): spreads and IVs are then unknown,
+    # and "not liquid" means "not checked", not "thin".
+    quotes_available: bool = False
     options_liquid: bool = False
     unusual_call_flow: bool = False
     unusual_put_flow: bool = False
@@ -54,14 +57,47 @@ def _safe_int(val: Any) -> int:
     return int(round(f)) if f is not None and f > 0 else 0
 
 
+# Lowest believable at-the-money implied volatility for a listed US stock. Yahoo reports placeholder IVs (a few
+# percent) for contracts with no live bid, e.g. before the open; those must read as "unavailable", not as a value.
+MIN_PLAUSIBLE_IV = 0.05
+MAX_PLAUSIBLE_IV = 5.0
+# A swing or position trade (2-8 weeks, months) needs an expiry that outlasts it: the second expiration is the first
+# one at least this many days out, not the next weekly.
+SWING_MIN_DTE = 30
+
+
+def _usable_iv(iv: float | None, bid: float | None) -> bool:
+    """An IV counts only when the contract has a live bid and the IV is in a believable range."""
+    return iv is not None and bid is not None and bid > 0 and MIN_PLAUSIBLE_IV <= iv <= MAX_PLAUSIBLE_IV
+
+
+def options_unavailable_text(opt: dict[str, Any]) -> str:
+    """The plain-words line a card shows when the screen has no options data for a stock."""
+    if opt.get("source") == "fetch_failed":
+        return "Options data could not be loaded today, so this card has no options read."
+    if opt.get("source") == "skipped":
+        return "Options data was not checked in this run."
+    return "No listed options for this stock."
+
+
+def _days_to(expiry: str | None, opt: dict[str, Any]) -> int | None:
+    """Calendar days from the pull date to `expiry`, using the summary's nearest expiry and its day count."""
+    try:
+        pulled = dt.date.fromisoformat(str(opt["nearest_expiry"])) - dt.timedelta(days=int(opt["nearest_dte"]))
+        return (dt.date.fromisoformat(str(expiry)) - pulled).days
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def select_target_expirations(
     expirations: list[str] | tuple[str, ...],
     as_of: dt.date,
     max_expirations: int = 2,
-    min_dte: int = 5,
+    min_dte: int = 7,
     max_dte: int = 60,
 ) -> list[str]:
-    """Pick up to `max_expirations` near-term expirations (preferring 5-60 DTE)."""
+    """Pick near-term expirations within min_dte..max_dte: the nearest one (outlasts a 1-5 trading-day hold), then the
+    nearest at least SWING_MIN_DTE days out (for 2-8 week and longer ideas), then the next nearest."""
     parsed: list[tuple[int, str]] = []
     for exp in expirations:
         try:
@@ -73,7 +109,10 @@ def select_target_expirations(
             parsed.append((dte, str(exp)[:10]))
 
     parsed.sort(key=lambda x: x[0])
-    preferred = [exp for dte, exp in parsed if min_dte <= dte <= max_dte]
+    in_range = [(dte, exp) for dte, exp in parsed if min_dte <= dte <= max_dte]
+    preferred = [exp for _, exp in in_range[:1]]
+    preferred += [exp for dte, exp in in_range if dte >= SWING_MIN_DTE and exp not in preferred][:1]
+    preferred += [exp for _, exp in in_range if exp not in preferred]
     if len(preferred) >= max_expirations:
         return preferred[:max_expirations]
 
@@ -109,6 +148,7 @@ def summarize_options_chains(
     unusual_contracts: list[dict[str, Any]] = []
     chain_quotes: dict[str, dict[str, list[dict[str, Any]]]] = {}
     scanned_exps: list[str] = []
+    live_quotes = False
 
     for exp_str, calls_df, puts_df in chains:
         has_any = False
@@ -157,15 +197,17 @@ def summarize_options_chains(
                         )
                     # Near-ATM band: within +/- 5% of spot
                     if abs(moneyness) <= 0.05:
-                        if iv is not None and 0.01 <= iv <= 5.0:
+                        if _usable_iv(iv, bid):
                             atm_ivs.append(iv)
                         if bid is not None and ask is not None and bid > 0 and ask >= bid and mid and mid > 0:
                             atm_spreads.append((ask - bid) / mid)
                     # OTM skew band: 5%-12% OTM
-                    if opt_type == "PUT" and -0.12 <= moneyness <= -0.05 and iv is not None and 0.01 <= iv <= 5.0:
+                    if opt_type == "PUT" and -0.12 <= moneyness <= -0.05 and _usable_iv(iv, bid):
                         otm_put_ivs.append(iv)
-                    if opt_type == "CALL" and 0.05 <= moneyness <= 0.12 and iv is not None and 0.01 <= iv <= 5.0:
+                    if opt_type == "CALL" and 0.05 <= moneyness <= 0.12 and _usable_iv(iv, bid):
                         otm_call_ivs.append(iv)
+                if bid is not None and bid > 0:
+                    live_quotes = True
 
                 # Flag individual unusual contracts (volume >= 100 and Vol/OI >= 1.5)
                 vol_oi = vol / max(oi, 1)
@@ -268,6 +310,7 @@ def summarize_options_chains(
         atm_iv=atm_iv,
         iv_skew=iv_skew,
         avg_atm_spread_pct=avg_spread,
+        quotes_available=live_quotes,
         options_liquid=options_liquid,
         unusual_call_flow=unusual_call_flow,
         unusual_put_flow=unusual_put_flow,
@@ -298,17 +341,33 @@ def build_options_playbook(
     opt = options_flow or {}
 
     if not opt.get("has_options"):
+        share_step = (
+            f"Buy stock shares while the price is inside ${entry_low:.2f}–${entry_high:.2f}, using a limit order."
+            if side == "LONG"
+            else f"Short the stock (sell borrowed shares) while the price is inside ${entry_low:.2f}–${entry_high:.2f}, "
+            "using a limit order. Check with your broker that shares can be borrowed first."
+        )
+        source = opt.get("source")
+        if source == "fetch_failed":
+            vehicle = "Stock shares (options data could not be loaded today)"
+            note = "Options data could not be loaded today, so this plan uses stock shares; options may still exist."
+        elif source == "skipped":
+            vehicle = "Stock shares (options were not checked in this run)"
+            note = "Options were not checked in this run, so this plan uses stock shares; options may still exist."
+        else:
+            vehicle = "Stock shares only (no listed options)"
+            note = "No listed options were found for this stock, so the plan uses stock shares only."
         return {
             "available": False,
             "option_type": opt_type,
-            "recommended_vehicle": "Stock shares only (no listed options found)",
-            "liquidity_note": "No listed options chain is available for this stock. Use regular stock shares only.",
+            "recommended_vehicle": vehicle,
+            "liquidity_note": note,
             "expiry": None,
             "long_strike": None,
             "short_strike": None,
             "steps": [
-                f"Buy or short stock shares inside ${entry_low:.2f}–${entry_high:.2f} (no listed options exist).",
-                f"Exit for a loss if the stock closes {stop_dir} ${stop_price:.2f}; take profits near ${target_price:.2f}.",
+                f"1. {share_step}",
+                f"2. Exit for a loss if the stock closes {stop_dir} ${stop_price:.2f}; take profits near ${target_price:.2f}.",
             ],
         }
 
@@ -370,6 +429,13 @@ def build_options_playbook(
             + (f" ({avg_spread * 100:.1f}% average spread)" if avg_spread is not None else "")
             + ". Still use limit orders near the midpoint."
         )
+    elif avg_spread is None and not opt.get("quotes_available", True):
+        vehicle = f"Stock shares; options only after checking live prices (strict Limit {spread_name})"
+        liquidity_note = (
+            "Option prices were not being quoted when this data was pulled (before the market opened), "
+            "so how easy these options are to trade is unknown. Check the live buy and sell prices first; "
+            "stock shares are the simpler choice. Never use a Market Order on an option."
+        )
     else:
         spread_detail = f" ({avg_spread * 100:.1f}% buy/sell gap)" if avg_spread is not None else " (light trading volume or wide quotes)"
         vehicle = f"Prefer stock shares; if using options, use a strict Limit {spread_name}"
@@ -378,15 +444,24 @@ def build_options_playbook(
             "Buying or shorting stock shares gives cleaner pricing. If you still place an option trade, never use a Market Order."
         )
 
-    horizon_exp_note = (
-        f"Pick expiration {chosen_exp} (or 3–6+ months out for a multi-month hold so time decay does not hurt you)."
-        if (chosen_exp and horizon == "1-6m+")
-        else (
-            f"Pick expiration {chosen_exp} (gives at least 2–6 weeks so a slow move does not expire worthless)."
-            if chosen_exp
-            else "Pick an expiration at least 3–6 weeks out (or 3–6+ months for multi-month holds)."
+    chosen_dte = _days_to(chosen_exp, opt)
+    hold_days = {"1-5d": 7, "2-8w": 56}.get(horizon)
+    if chosen_exp and horizon == "1-6m+":
+        horizon_exp_note = (
+            f"The nearest listed expiration here is {chosen_exp}, too soon for a multi-month idea: "
+            "pick one 3–6+ months out so time decay does not hurt you."
         )
-    )
+    elif chosen_exp and chosen_dte is not None:
+        horizon_exp_note = f"Pick expiration {chosen_exp} ({chosen_dte} days away)."
+        if hold_days is not None and chosen_dte < hold_days:
+            horizon_exp_note += (
+                " That can end before this idea has fully played out, and an option loses value fast in its last weeks; "
+                "a later expiration costs more but gives the move more time."
+            )
+    elif chosen_exp:
+        horizon_exp_note = f"Pick expiration {chosen_exp}."
+    else:
+        horizon_exp_note = "Pick an expiration at least 3–6 weeks out (or 3–6+ months for multi-month holds)."
 
     if long_strike is not None and short_strike is not None:
         single_cost_txt = f" (recent midpoint ~${long_mid:.2f}/share, or ~${est_single_cost_usd:,.0f} per 1-contract lot)" if est_single_cost_usd else ""
@@ -462,6 +537,8 @@ def fetch_options_flow(
             except Exception:
                 continue
 
+        if not chains:
+            return OptionsFlowSummary(source="fetch_failed").to_dict()
         return summarize_options_chains(spot_price, as_of, chains, source="yfinance").to_dict()
     except Exception:
-        return OptionsFlowSummary().to_dict()
+        return OptionsFlowSummary(source="fetch_failed").to_dict()

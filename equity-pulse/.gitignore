@@ -11,3 +11,8 @@ data/*.pem
 *.egg-info/
 dist/
 build/
+data/backup/
+data/work/
+data/runs.jsonl
+data/setups.jsonl
+data/draft_*.md

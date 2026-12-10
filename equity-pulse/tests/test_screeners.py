@@ -1,5 +1,6 @@
 """Hermetic tests for Universe filters, blocklist, cooldowns, and Buckets 1/2/3 scorers."""
 
+import dataclasses
 import datetime as dt
 from pathlib import Path
 
@@ -61,7 +62,7 @@ def _base_record(ticker: str = "ACME", mcap: float = 150_000_000.0) -> dict:
 
 
 def test_blocklist_and_liquidity_filters() -> None:
-    cfg = load_universe_config()
+    cfg = dataclasses.replace(load_universe_config(), do_not_trade={"GOOGL"})
     ok_goog, reason_goog = passes_universe_filter(_base_record("GOOGL", mcap=2_000_000_000_000), cfg)
     assert not ok_goog and reason_goog == "blocklisted_do_not_trade"
 

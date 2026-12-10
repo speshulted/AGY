@@ -39,7 +39,7 @@ Strictly **research-only** daily US equity screening, multi-agent filing synthes
 
 ## Multi-Agent Workflow & Scheduling
 
-- **Antigravity Workflow**: Run `workflows/daily_scan.py` via `run_workflow` to execute Stage 1 (deterministic CLI), Stage 2 (parallel `catalyst-swing-analyst` + `forensic-fundamental-analyst`), and Stage 3 (`risk-critic` + deterministic `validate-report` + ledger recording + mobile push).
+- **Antigravity Workflow**: Run `workflows/daily_scan.py` via `run_workflow` to execute Stage 1 (grade, ingest with feed-outage check, screen, enrich, shadow baseline), Stage 2 (one `catalyst-swing-analyst` / `forensic-fundamental-analyst` pass per candidate in screen-score order, plus the `open-picks-checker` news check), and Stage 3 (`risk-critic` + `repair-report` + `validate-report` + ledger recording + HTML + run log + mobile push). See [docs/INTEGRATION_2026-12-10.md](docs/INTEGRATION_2026-12-10.md) for the improvements ported from the colleague fork.
 - **Schedule (07:30 ET Weekdays)**:
   - Windows Task Scheduler: `.\scripts\install_schedule.ps1` (pass `-DryRun` to preview)
   - Unix / WSL cron: `./scripts/install_schedule.sh`

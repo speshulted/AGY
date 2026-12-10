@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import sys
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -42,23 +43,31 @@ class FtdRecord:
 def parse_finra_regsho_text(text: str) -> dict[str, FinraShortRecord]:
     """Parse FINRA CNMSshvolYYYYMMDD.txt pipe-delimited content into a symbol map."""
     records: dict[str, FinraShortRecord] = {}
+    data_rows = bad_rows = 0
     for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("Date|"):
             continue
         parts = line.split("|")
-        if len(parts) < 5:
+        if len(parts) == 1 and line.isdigit():  # the file's trailer: its row count
+            continue
+        data_rows += 1
+        if len(parts) < 5:  # counted, so a delimiter change warns
+            bad_rows += 1
             continue
         date_str, symbol = parts[0].strip(), parts[1].strip().upper()
         try:
-            short_vol = int(parts[2].strip())
-            exempt_vol = int(parts[3].strip())
-            total_vol = int(parts[4].strip())
+            # FINRA's file carries fractional share volumes ("306513.965665"); int() alone rejected ~97% of rows.
+            short_raw = float(parts[2].strip())
+            exempt_vol = int(round(float(parts[3].strip())))
+            total_raw = float(parts[4].strip())
         except ValueError:
+            bad_rows += 1
             continue
-        if total_vol <= 0:
+        if total_raw <= 0:
             continue
-        ratio = short_vol / total_vol
+        short_vol, total_vol = int(round(short_raw)), int(round(total_raw))
+        ratio = short_raw / total_raw
         records[symbol] = FinraShortRecord(
             date=date_str,
             symbol=symbol,
@@ -67,6 +76,8 @@ def parse_finra_regsho_text(text: str) -> dict[str, FinraShortRecord]:
             total_volume=total_vol,
             short_vol_ratio=round(ratio, 4),
         )
+    if data_rows and bad_rows / data_rows > 0.10:  # a format change must be loud, never a silent near-empty map
+        print(f"warning: FINRA short-volume file: {bad_rows} of {data_rows} rows did not parse", file=sys.stderr)
     return records
 
 

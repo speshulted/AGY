@@ -6,6 +6,12 @@ from typing import Any
 
 from src.config import UniverseConfig
 from src.ingest.options_flow import build_options_playbook
+from src.screener.context import candidate_context
+
+
+def _num2(x: float | None) -> str:
+    """Two decimals, or N/A when the ratio has no denominator (e.g. no call volume at all)."""
+    return f"{x:.2f}" if x is not None else "N/A"
 
 
 def _build_swing_levels(direction: str, close: float, atr14: float | None, min_rr: float = 2.0) -> dict[str, float]:
@@ -37,6 +43,7 @@ def score_bucket_2(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
     short_info = record.get("short_interest", {})
     earnings = record.get("earnings", {})
     options_flow = record.get("options_flow") or {}
+    ctx = candidate_context(record)
 
     ticker = str(record["ticker"]).upper()
     close = market.get("close")
@@ -89,6 +96,14 @@ def score_bucket_2(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
     warnings: list[str] = []
     if days_to_earnings is not None:
         warnings.append(f"Days to earnings: {days_to_earnings}")
+    else:
+        warnings.append(f"Earnings date unknown ({ctx['data_gaps'].get('earnings_date', 'no calendar read')}).")
+    if eps_rev == "UNKNOWN":
+        # The revisions gate still lets UNKNOWN through (unchanged); the card must say it was not checked.
+        warnings.append(
+            f"Estimate revisions unknown ({ctx['data_gaps'].get('eps_revision', 'no source read')}): "
+            "this setup passed the revisions check without that data."
+        )
 
     if insider_cluster_long or squeeze_long or options_flow_long:
         score = 65.0
@@ -106,7 +121,7 @@ def score_bucket_2(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
             voi = options_flow.get("call_vol_to_oi")
             iv = options_flow.get("atm_iv")
             reasons.append(
-                f"Unusual bullish options flow: P/C vol {pc:.2f}, Call Vol/OI {voi:.2f}x"
+                f"Unusual bullish options flow: P/C vol {_num2(pc)}, Call Vol/OI {_num2(voi)}x"
                 + (f", ATM IV {iv * 100:.1f}%" if iv is not None else "")
             )
         if options_flow.get("unusual_put_flow"):
@@ -141,6 +156,7 @@ def score_bucket_2(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
                 "short_interest": short_info,
                 "options_flow": options_flow,
                 "options_playbook": playbook,
+                **ctx,
                 **levels,
             }
         )
@@ -183,7 +199,7 @@ def score_bucket_2(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
             if not insider_dist_short:
                 reasons.append("Lower high below 50d SMA")
             reasons.append(
-                f"Unusual bearish options flow: P/C vol {pc:.2f}, Put Vol/OI {voi:.2f}x"
+                f"Unusual bearish options flow: P/C vol {_num2(pc)}, Put Vol/OI {_num2(voi)}x"
                 + (f", ATM IV {iv * 100:.1f}%" if iv is not None else "")
             )
         if options_flow.get("unusual_call_flow"):
@@ -218,6 +234,7 @@ def score_bucket_2(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
                 "short_interest": short_info,
                 "options_flow": options_flow,
                 "options_playbook": playbook,
+                **ctx,
                 **levels,
             }
         )

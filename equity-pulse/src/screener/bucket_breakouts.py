@@ -6,6 +6,7 @@ from typing import Any
 
 from src.config import UniverseConfig
 from src.ingest.options_flow import build_options_playbook
+from src.screener.context import candidate_context
 
 
 def _build_levels(direction: str, close: float, atr14: float | None, min_rr: float = 2.0) -> dict[str, float]:
@@ -56,6 +57,7 @@ def score_bucket_1(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
     sec = record.get("sec", {})
     short_info = record.get("short_interest", {})
     options_flow = record.get("options_flow") or {}
+    ctx = candidate_context(record)
 
     ticker = str(record["ticker"]).upper()
     close = market.get("close")
@@ -147,6 +149,7 @@ def score_bucket_1(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
                 "metrics": market,
                 "options_flow": options_flow,
                 "options_playbook": playbook,
+                **ctx,
                 **levels,
             }
         )
@@ -216,6 +219,7 @@ def score_bucket_1(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
                 "short_interest": short_info,
                 "options_flow": options_flow,
                 "options_playbook": playbook,
+                **ctx,
                 **levels,
             }
         )

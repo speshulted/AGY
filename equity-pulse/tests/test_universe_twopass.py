@@ -1,5 +1,7 @@
 """Hermetic tests for Full US Equity Universe discovery and Two-Pass Long/Short pre-screening."""
 
+import dataclasses
+
 from src.config import load_universe_config
 from src.ingest.finra_short import FinraShortRecord
 from src.ingest.universe import (
@@ -30,7 +32,7 @@ File Creation Time: 1120202618:00||||||
 
 
 def test_universe_discovery_filters_etfs_warrants_spacs_and_blocklist() -> None:
-    cfg = load_universe_config()
+    cfg = dataclasses.replace(load_universe_config(), do_not_trade={"GOOGL"})
     nas = parse_nasdaq_listed_text(SAMPLE_NASDAQ)
     assert set(nas.keys()) == {"AAPL", "GOOGL", "NOSEC"}
 

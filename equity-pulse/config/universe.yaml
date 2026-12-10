@@ -55,7 +55,48 @@ dual_strategy:
 
 full_scan:
   ohlcv_chunk_size: 150             # Tickers per yfinance batch download chunk
-  max_pass2_enrich: 120             # Top balanced Long/Short Pass-1 qualifiers enriched via SEC EDGAR
+  max_pass2_enrich: 200             # Pass-1 qualifiers enriched (Yahoo, SEC EDGAR, Finnhub, options); was 120
+  fundamental_prescreen_slots: 40   # of those, kept for fast revenue growers with no price trigger (SEC frames)
+  pass2_time_budget_sec: 900        # enrichment stops here, dropping the lowest-ranked tickers; ingest's own limit is 35 min
+
+# Honest grading: next-open fill, gap-aware stop/target, cost tiered by dollar volume, total-return prices,
+# judged against holding the benchmark (shorts also on whether they fell more than it)
+grading:
+  # Cost per side by the stock's 20-day average daily dollar volume: [minimum dollar volume, cost per side].
+  # Model estimate -- 2026-12-03, set conservatively (PMbot lesson 2) as half the quoted spread plus impact for a
+  # small order; not measured on our own fills. Anchors: the SEC's small-cap liquidity study (Collver 2014,
+  # https://www.sec.gov/marketstructure/research/small_cap_liquidity.pdf: stocks under $1B much less liquid than
+  # $1B-$5B ones) and the SEC 2004 order-execution memo (effective spreads widest for the smallest firms,
+  # https://www.sec.gov/rules/proposed/s71004/oeamemo121504.pdf). The top tier keeps the earlier flat 0.10%.
+  cost_tiers:
+    - [100000000, 0.0010]           # $100M+ a day: 0.10%
+    - [20000000, 0.0020]            # $20M-$100M: 0.20%
+    - [5000000, 0.0035]             # $5M-$20M: 0.35%
+    - [0, 0.0060]                   # under $5M: 0.60%
+  cost_per_side: 0.006              # dollar volume unknown: the costliest tier
+  # Trading days from entry_date, by bucket, matching the cards' stated horizons (2-8 weeks, 1-6 months+).
+  # Stored with each pick when recorded: picks recorded before 2026-12-03 keep 5 / 20 / 60.
+  horizon_days: {1: 5, 2: 40, 3: 120}
+  benchmark: IWM                    # buy-and-hold comparison
+  no_bar_days: 5                    # benchmark bars with no ticker bar before a pick is NO_ENTRY / data_gap
+  restate_max: 0.20                 # split-adjusted ref_date close re-stated by more than this -> price_anomaly
+
+# Judging rule, fixed before the first live pick; part of the setup hash
+judging:
+  min_closed: 20
+  min_entry_dates: 10
+
+# Self-check: this many full runs in a row with no write-up through is treated as broken
+selfcheck:
+  dry_runs: 5
+
+# Model label stamped on ledger rows and in the setup hash (left out of the hash's config part, so budget tweaks
+# don't restart the count). In this repo the Antigravity workflow (workflows/daily_scan.py) runs the agents, so the
+# label names that runner. The cost/call caps are only read by the self-check's budget line.
+llm:
+  model: antigravity-workflow
+  daily_cost_cap_usd: 25.00
+  daily_call_cap: 60
 
 # Sample liquid + mid/small-cap universe for fast --smoke end-to-end verification
 smoke_tickers:
