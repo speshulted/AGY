@@ -8,7 +8,8 @@ Examples:
     python scripts/audit_agent_security.py
     python scripts/audit_agent_security.py C:\\path\\to\\cloned-repo
     python scripts/audit_agent_security.py --staged
-    python scripts/audit_agent_security.py --diff HEAD...colleague/main
+    python scripts/audit_agent_security.py --ref colleague/main
+    python scripts/audit_agent_security.py --diff HEAD...origin/main
 """
 
 from __future__ import annotations
@@ -169,10 +170,10 @@ def audit_hooks_json(rel_posix: str, text: str) -> list[Finding]:
     return findings
 
 
-def audit_single_file(path: Path, root: Path) -> list[Finding]:
+def audit_entry(rel_posix: str, size: int, read_text_fn) -> list[Finding]:
     findings: list[Finding] = []
-    rel_posix = normalize_rel(path, root)
-    name = path.name
+    name = rel_posix.split("/")[-1]
+    suffix = Path(name).suffix.lower()
 
     # 1. Exact IOC filenames or suffix paths
     if name in KNOWN_IOC_FILENAMES:
@@ -186,11 +187,7 @@ def audit_single_file(path: Path, root: Path) -> list[Finding]:
         findings.append(Finding("HIGH", rel_posix, "Cursor rule file (.mdc) found; review before opening."))
 
     # 2. Executable scripts inside hidden agent/IDE/GitHub directories
-    if is_in_sensitive_dir(rel_posix) and path.suffix.lower() in SCRIPT_EXTENSIONS_IN_HIDDEN:
-        try:
-            size = path.stat().st_size
-        except OSError:
-            size = 0
+    if is_in_sensitive_dir(rel_posix) and suffix in SCRIPT_EXTENSIONS_IN_HIDDEN:
         if size >= LARGE_HIDDEN_SCRIPT_BYTES:
             findings.append(
                 Finding("HIGH", rel_posix, f"Large script ({size:,} bytes) inside hidden config directory.")
@@ -202,7 +199,7 @@ def audit_single_file(path: Path, root: Path) -> list[Finding]:
 
     # 3. Inspect contents of sensitive config/instruction/workflow files
     if is_sensitive_file(rel_posix):
-        text = read_text_safe(path)
+        text = read_text_fn()
         if name == "hooks.json":
             findings.extend(audit_hooks_json(rel_posix, text))
 
@@ -210,11 +207,61 @@ def audit_single_file(path: Path, root: Path) -> list[Finding]:
             if pattern.search(text):
                 findings.append(Finding("HIGH", rel_posix, f"{label} pattern matched."))
 
-        if "/.github/workflows/" in ("/" + rel_posix) and path.suffix.lower() in {".yml", ".yaml"}:
+        if "/.github/workflows/" in ("/" + rel_posix) and suffix in {".yml", ".yaml"}:
             for label, pattern in WORKFLOW_RISK_PATTERNS:
                 if pattern.search(text):
                     findings.append(Finding("MEDIUM", rel_posix, f"Workflow risk: {label}."))
 
+    return findings
+
+
+def audit_single_file(path: Path, root: Path) -> list[Finding]:
+    rel_posix = normalize_rel(path, root)
+    try:
+        size = path.stat().st_size
+    except OSError:
+        size = 0
+    return audit_entry(rel_posix, size, lambda: read_text_safe(path))
+
+
+def read_git_blob_text(root: Path, ref: str, rel_posix: str, max_bytes: int = 512_000) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(root), "show", f"{ref}:{rel_posix}"],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout[:max_bytes].decode("utf-8", errors="replace")
+
+
+def scan_git_ref(root: Path, ref: str) -> list[Finding]:
+    findings: list[Finding] = []
+    proc = subprocess.run(
+        ["git", "-C", str(root), "ls-tree", "-r", "-l", ref],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        findings.append(Finding("HIGH", ".", f"git ls-tree failed for '{ref}': {proc.stderr.strip()}"))
+        return findings
+
+    for line in proc.stdout.splitlines():
+        if "\t" not in line:
+            continue
+        meta, rel_posix = line.split("\t", 1)
+        parts = meta.split()
+        size = int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else 0
+        if is_secret_filename(rel_posix):
+            findings.append(Finding("HIGH", rel_posix, f"Secret or private key file present in '{ref}'."))
+        findings.extend(
+            audit_entry(
+                rel_posix,
+                size,
+                lambda r=rel_posix: read_git_blob_text(root, ref, r),
+            )
+        )
     return findings
 
 
@@ -281,7 +328,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Audit repositories or Git diffs for AI-Hulud indicators.")
     parser.add_argument("path", nargs="?", default=".", help="Repository or folder path to scan (default: .)")
     parser.add_argument("--staged", action="store_true", help="Scan only Git staged changes.")
-    parser.add_argument("--diff", dest="diff_spec", help="Scan changed files for a Git diff spec (e.g. HEAD...colleague/main).")
+    parser.add_argument("--ref", dest="git_ref", help="Scan a fetched Git branch or ref without checking it out (e.g. colleague/main).")
+    parser.add_argument("--diff", dest="diff_spec", help="Scan changed files for a Git diff spec (e.g. HEAD...origin/main).")
     parser.add_argument("--show-info", action="store_true", help="Print allowlisted INFO findings.")
     args = parser.parse_args()
 
@@ -290,7 +338,9 @@ def main() -> int:
         print(f"ERROR: Path does not exist: {root}", file=sys.stderr)
         return 2
 
-    if args.staged or args.diff_spec:
+    if args.git_ref:
+        findings = scan_git_ref(root, ref=args.git_ref)
+    elif args.staged or args.diff_spec:
         findings = scan_git_diff(root, staged=args.staged, diff_spec=args.diff_spec)
     else:
         findings = scan_workspace(root)
