@@ -1,0 +1,718 @@
+"""Portfolio holdings parser, live market refresh, and deterministic risk/tax diagnostics.
+
+Strictly research-only: reads a brokerage positions CSV (e.g., Schwab export), refreshes live OHLCV/options
+metrics for core holdings, detects concentration, self-canceling hedges, volatility-decay ETFs, and taxable
+account tax-loss harvesting / 30-day wash-sale windows, and outputs a verified JSON snapshot for the daily
+Portfolio Analyst and HTML dashboard.
+"""
+
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import io
+import re
+from pathlib import Path
+from typing import Any
+
+from src.config import DATA_DIR, UniverseConfig, load_universe_config
+from src.ingest.market_data import MarketSnapshot, fetch_batch_market_snapshots
+from src.ingest.options_flow import fetch_options_flow
+
+DEFAULT_CORE_MIN_USD = 1000.0
+DEFAULT_CONCENTRATION_PCT = 10.0
+
+_CUSIP_RE = re.compile(r"^[0-9]{9}$|^[0-9A-Z]{9}$")
+_LEVERAGED_RE = re.compile(
+    r"\b(?:2X|3X|-2X|-3X|ULTRA|LEVERAGED|INVERSE|VIX\s+FUTURES|YIELDMAX|DIREXION|GRANITESHARES|TRADR|PROSHARES\s+ULTRA)\b"
+    r"|\bSHORT\s+[A-Z]{1,5}\b",
+    re.IGNORECASE,
+)
+_DELISTED_RE = re.compile(
+    r"BANKRUPTCY|MANDATORY\s+MERGER|POSSIBLE\s+FUTURE\s+PAYMENT|LIQUIDAT|DELIST",
+    re.IGNORECASE,
+)
+_MLP_RE = re.compile(r"\bL\s*P\b|\bPARTNERS?\b", re.IGNORECASE)
+_INVERSE_TARGET_RE = re.compile(r"(?:(\d)X\s+)?SHORT\s+([A-Z]{1,5})\b", re.IGNORECASE)
+
+# Explicit fallback map for known single-stock inverse ETFs if the description is abbreviated
+KNOWN_INVERSE_ETFS: dict[str, tuple[str, float]] = {
+    "NVD": ("NVDA", 2.0),
+    "NVDQ": ("NVDA", 2.0),
+    "NVDS": ("NVDA", 1.5),
+    "TSLQ": ("TSLA", 2.0),
+    "TSLS": ("TSLA", 1.0),
+    "TSLZ": ("TSLA", 2.0),
+    "SQQQ": ("QQQ", 3.0),
+    "SPXS": ("SPY", 3.0),
+    "SOXS": ("SOXX", 3.0),
+}
+
+
+def _parse_money(raw: str | None) -> float | None:
+    if raw is None:
+        return None
+    s = raw.strip().replace("$", "").replace(",", "").replace("%", "")
+    if not s or s.upper() in {"N/A", "--", "-"}:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _is_delisted_symbol(sym: str, desc: str, price: float | None) -> bool:
+    s = sym.strip().upper()
+    if not s or " " in s or s == "NO NUMBER":
+        return True
+    if _DELISTED_RE.search(desc):
+        return True
+    if len(s) == 9 and any(ch.isdigit() for ch in s) and _CUSIP_RE.match(s):
+        return True
+    if price is None or price <= 0:
+        return True
+    return False
+
+
+def _is_adr_or_otc(sym: str, desc: str) -> bool:
+    u = sym.upper()
+    if re.search(r"\bADR\b|\bORDF\b|\bFSPONSORED\b|\bFUNSPONSORED\b", desc, re.IGNORECASE):
+        return True
+    if len(u) == 5 and u.endswith(("F", "Y")) and u.isalpha():
+        return True
+    return False
+
+
+def parse_positions_csv(path: Path, cfg: UniverseConfig | None = None) -> dict[str, Any]:
+    """Parse a brokerage positions CSV export into structured account and holding records."""
+    config = cfg or load_universe_config()
+    text = Path(path).read_text(encoding="utf-8-sig")
+    lines = text.splitlines()
+
+    account_label = ""
+    as_of_raw = ""
+    header_idx = None
+    for idx, ln in enumerate(lines):
+        stripped = ln.strip().strip('"')
+        if not account_label and stripped.lower().startswith("positions for account"):
+            account_label = stripped
+            m = re.search(r"as of\s+(.+)$", stripped, re.IGNORECASE)
+            if m:
+                as_of_raw = m.group(1).strip()
+        if ln.lstrip().startswith('"Symbol"') or ln.lstrip().startswith("Symbol,"):
+            header_idx = idx
+            break
+
+    if header_idx is None:
+        raise ValueError(f"Could not locate 'Symbol' header row in {path}")
+
+    reader = csv.DictReader(io.StringIO("\n".join(lines[header_idx:])))
+
+    def _get(row: dict[str, Any], *prefixes: str) -> str:
+        for k, v in row.items():
+            if not k:
+                continue
+            kl = k.strip().lower()
+            for pref in prefixes:
+                if kl == pref or kl.startswith(pref):
+                    return (v or "").strip()
+        return ""
+
+    holdings: list[dict[str, Any]] = []
+    cash_usd = 0.0
+    reported_total: dict[str, Any] = {}
+
+    for row in reader:
+        sym = _get(row, "symbol").strip()
+        if not sym:
+            continue
+        sym_l = sym.lower()
+        if "cash & cash" in sym_l or sym_l == "cash":
+            cash_usd = _parse_money(_get(row, "mkt val", "market value")) or 0.0
+            continue
+        if "positions total" in sym_l or "account total" in sym_l:
+            reported_total = {
+                "market_value": _parse_money(_get(row, "mkt val", "market value")),
+                "day_change_usd": _parse_money(_get(row, "day chng $")),
+                "day_change_pct": _parse_money(_get(row, "day chng %")),
+                "cost_basis": _parse_money(_get(row, "cost basis")),
+                "gain_pct": _parse_money(_get(row, "gain %")),
+                "gain_usd": _parse_money(_get(row, "gain $")),
+            }
+            continue
+
+        desc = _get(row, "description")
+        qty = _parse_money(_get(row, "qty")) or 0.0
+        price = _parse_money(_get(row, "price"))
+        mkt_val = _parse_money(_get(row, "mkt val", "market value"))
+        cost_basis = _parse_money(_get(row, "cost basis"))
+        gain_usd = _parse_money(_get(row, "gain $"))
+        gain_pct = _parse_money(_get(row, "gain %"))
+        pct_acct = _parse_money(_get(row, "% of acct"))
+        asset_type = _get(row, "asset type") or "Equity"
+        reinvest = _get(row, "reinvest?")
+        rating = _get(row, "ratings")
+
+        if mkt_val is None and price is not None:
+            mkt_val = round(qty * price, 2)
+        if gain_usd is None and mkt_val is not None and cost_basis is not None:
+            gain_usd = round(mkt_val - cost_basis, 2)
+        if gain_pct is None and gain_usd is not None and cost_basis and cost_basis > 0:
+            gain_pct = round(gain_usd / cost_basis * 100.0, 2)
+
+        delisted = _is_delisted_symbol(sym, desc, price)
+        leveraged = bool(_LEVERAGED_RE.search(desc) or sym.upper() in KNOWN_INVERSE_ETFS or sym.upper() in {"UVIX", "ULTY", "GUSH", "SPXL"})
+        is_etf = "etf" in asset_type.lower() or "fund" in asset_type.lower()
+        is_mlp = (not is_etf) and bool(_MLP_RE.search(desc))
+        is_adr_otc = _is_adr_or_otc(sym, desc)
+        avg_cost = round(cost_basis / qty, 4) if (cost_basis is not None and qty > 0) else None
+        optionable_contracts = int(qty // 100) if (not delisted and not is_adr_otc and qty >= 100) else 0
+
+        holdings.append(
+            {
+                "symbol": sym.upper(),
+                "description": desc,
+                "asset_type": asset_type,
+                "is_etf": is_etf,
+                "qty": qty,
+                "avg_cost": avg_cost,
+                "csv_price": price,
+                "csv_market_value": round(mkt_val, 2) if mkt_val is not None else 0.0,
+                "cost_basis": round(cost_basis, 2) if cost_basis is not None else None,
+                "csv_gain_usd": round(gain_usd, 2) if gain_usd is not None else None,
+                "csv_gain_pct": round(gain_pct, 2) if gain_pct is not None else None,
+                "csv_pct_acct": pct_acct,
+                "broker_rating": rating if rating not in {"", "-", "--"} else None,
+                "reinvest": reinvest if reinvest not in {"", "N/A"} else None,
+                "delisted_or_corp_action": delisted,
+                "leveraged_or_decaying": leveraged,
+                "is_mlp": is_mlp,
+                "is_adr_or_otc": is_adr_otc,
+                "in_screen_do_not_trade": sym.upper() in config.do_not_trade,
+                "optionable_lot_contracts": optionable_contracts,
+            }
+        )
+
+    return {
+        "account_label": account_label,
+        "as_of_raw": as_of_raw,
+        "cash_usd": round(cash_usd, 2),
+        "reported_total": reported_total,
+        "holdings": holdings,
+    }
+
+
+def detect_conflicting_pairs(positions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Detect inverse/short ETFs held simultaneously against the same underlying stock."""
+    by_sym = {p["symbol"]: p for p in positions}
+    conflicts: list[dict[str, Any]] = []
+    for p in positions:
+        sym = p["symbol"]
+        target: str | None = None
+        leverage = 1.0
+        if sym in KNOWN_INVERSE_ETFS:
+            target, leverage = KNOWN_INVERSE_ETFS[sym]
+        else:
+            m = _INVERSE_TARGET_RE.search(p.get("description") or "")
+            if m:
+                leverage = float(m.group(1) or 1.0)
+                target = m.group(2).upper()
+        if not target or target not in by_sym:
+            continue
+        long_pos = by_sym[target]
+        long_val = float(long_pos.get("live_market_value") or long_pos.get("csv_market_value") or 0.0)
+        short_val = float(p.get("live_market_value") or p.get("csv_market_value") or 0.0)
+        if long_val <= 0 or short_val <= 0:
+            continue
+        effective_short = round(short_val * leverage, 2)
+        net_exposure = round(long_val - effective_short, 2)
+        offset_pct = round(min(effective_short / long_val, 1.0) * 100.0, 1)
+        conflicts.append(
+            {
+                "long_symbol": target,
+                "inverse_symbol": sym,
+                "leverage": leverage,
+                "long_market_value": round(long_val, 2),
+                "inverse_market_value": round(short_val, 2),
+                "effective_short_exposure": effective_short,
+                "net_exposure_usd": net_exposure,
+                "pct_of_long_offset": offset_pct,
+                "combined_unrealized_usd": round(
+                    float(long_pos.get("live_gain_usd") or 0.0) + float(p.get("live_gain_usd") or 0.0), 2
+                ),
+                "summary": (
+                    f"{sym} ({leverage:g}x short {target}, ${short_val:,.2f}) creates ~${effective_short:,.2f} of short "
+                    f"daily exposure against ${long_val:,.2f} long {target}, offsetting {offset_pct:.1f}% of your {target} "
+                    f"position (net exposure ${net_exposure:+,.2f}) while losing money to daily compounding decay and fees."
+                ),
+            }
+        )
+    return conflicts
+
+
+def _technical_posture(close: float | None, m: dict[str, Any]) -> dict[str, Any]:
+    """Compute trend state and nearest chart support/resistance levels from market snapshot metrics."""
+    if not close or close <= 0 or not m:
+        return {"trend": "UNKNOWN", "support_level": None, "resistance_level": None}
+    sma50 = m.get("sma50")
+    sma200 = m.get("sma200")
+    ema20 = m.get("ema20")
+    atr14 = m.get("atr14")
+
+    if sma50 and sma200:
+        if close > sma50 > sma200:
+            trend = "UPTREND"
+        elif close < sma50 < sma200:
+            trend = "DOWNTREND"
+        elif close > sma50:
+            trend = "RECOVERING"
+        else:
+            trend = "PULLBACK_IN_UPTREND" if close > sma200 else "WEAK_SIDEWAYS"
+    elif sma50:
+        trend = "ABOVE_50D" if close > sma50 else "BELOW_50D"
+    else:
+        trend = "UNKNOWN"
+
+    below = [
+        (float(m[k]), label)
+        for k, label in (("low_20d", "20-day low"), ("sma50", "50-day avg"), ("low_50d", "50-day low"),
+                         ("sma200", "200-day avg"), ("low_52w", "52-week low"))
+        if m.get(k) is not None and 0 < float(m[k]) < close * 0.995
+    ]
+    above = [
+        (float(m[k]), label)
+        for k, label in (("high_20d", "20-day high"), ("sma50", "50-day avg"), ("high_55d", "55-day high"),
+                         ("sma200", "200-day avg"), ("high_52w", "52-week high"))
+        if m.get(k) is not None and float(m[k]) > close * 1.005
+    ]
+    support = max(below, key=lambda x: x[0]) if below else (
+        (round(close - 2.0 * float(atr14), 2), "2x ATR below") if atr14 and float(atr14) > 0 else None
+    )
+    resistance = min(above, key=lambda x: x[0]) if above else None
+    hi52 = m.get("high_52w")
+    lo52 = m.get("low_52w")
+
+    return {
+        "trend": trend,
+        "close": round(close, 4),
+        "sma50": round(float(sma50), 2) if sma50 else None,
+        "sma200": round(float(sma200), 2) if sma200 else None,
+        "ema20": round(float(ema20), 2) if ema20 else None,
+        "atr14": round(float(atr14), 2) if atr14 else None,
+        "rvol_20d": round(float(m["rvol_20d"]), 2) if m.get("rvol_20d") is not None else None,
+        "high_20d": round(float(m["high_20d"]), 2) if m.get("high_20d") else None,
+        "low_20d": round(float(m["low_20d"]), 2) if m.get("low_20d") else None,
+        "high_52w": round(float(hi52), 2) if hi52 else None,
+        "low_52w": round(float(lo52), 2) if lo52 else None,
+        "dist_from_52w_high_pct": round((close / float(hi52) - 1.0) * 100.0, 1) if hi52 and float(hi52) > 0 else None,
+        "dist_from_52w_low_pct": round((close / float(lo52) - 1.0) * 100.0, 1) if lo52 and float(lo52) > 0 else None,
+        "days_to_earnings": m.get("days_to_earnings"),
+        "support_level": round(support[0], 2) if support else None,
+        "support_label": support[1] if support else None,
+        "resistance_level": round(resistance[0], 2) if resistance else None,
+        "resistance_label": resistance[1] if resistance else None,
+    }
+
+
+def _preliminary_classification(
+    pos: dict[str, Any],
+    conflict_syms: set[str],
+    days_left_tax_year: int,
+) -> tuple[str, list[str]]:
+    """Assign a deterministic starting action category and plain-English risk flags."""
+    flags: list[str] = []
+    sym = pos["symbol"]
+    gain_usd = pos.get("live_gain_usd")
+    gain_pct = pos.get("live_gain_pct")
+    weight = pos.get("live_weight_pct") or 0.0
+    trend = (pos.get("technicals") or {}).get("trend", "UNKNOWN")
+
+    if sym in conflict_syms:
+        flags.append("CONFLICTING_HEDGE: Inverse ETF offsets a long stock you already hold")
+    if pos.get("leveraged_or_decaying"):
+        flags.append("VOLATILITY_DECAY: Daily-reset leveraged/inverse/VIX product loses value over long holds")
+    if weight >= DEFAULT_CONCENTRATION_PCT:
+        flags.append(f"CONCENTRATION: {weight:.1f}% of account (above {DEFAULT_CONCENTRATION_PCT:.0f}% single-name threshold)")
+    if pos.get("in_screen_do_not_trade"):
+        flags.append("PORTFOLIO_ONLY_OVERRIDE: Blocked from new-idea screen, reviewed here by request")
+    if pos.get("is_mlp"):
+        flags.append("MLP_K1_TAX: Master Limited Partnership issues Schedule K-1 with basis adjustments")
+    if pos.get("optionable_lot_contracts", 0) >= 1:
+        flags.append(f"OPTIONABLE_LOT: {pos['optionable_lot_contracts']} contract(s) eligible for covered calls/collars")
+    if gain_usd is not None and gain_usd <= -500.0 and days_left_tax_year <= 45:
+        flags.append(f"TAX_LOSS_HARVEST_WINDOW: ${abs(gain_usd):,.2f} unrealized loss ({days_left_tax_year}d left in tax year)")
+    if gain_pct is not None and gain_pct <= -75.0:
+        flags.append(f"SEVERE_DRAWDOWN: Down {gain_pct:.1f}% from cost basis")
+    if pos.get("screen_overlap"):
+        ov = pos["screen_overlap"]
+        flags.append(f"TODAY_SCREEN_SIGNAL: Triggered Bucket {ov['bucket']} {ov['direction']} (score {ov['score']})")
+
+    # Deterministic priority action label
+    if sym in conflict_syms and pos.get("leveraged_or_decaying"):
+        return "UNWIND_CONFLICT", flags
+    if pos.get("leveraged_or_decaying"):
+        return "CUT_DECAY_BLEED", flags
+    if gain_pct is not None and gain_pct <= -50.0 and trend in {"DOWNTREND", "BELOW_50D", "WEAK_SIDEWAYS", "UNKNOWN"}:
+        return "TAX_LOSS_HARVEST_OR_EXIT", flags
+    if gain_pct is not None and gain_pct >= 15.0:
+        return "LOCK_PROFIT_OR_TRAIL", flags
+    if weight >= 20.0:
+        return "MANAGE_CONCENTRATION_OR_HEDGE", flags
+    if gain_usd is not None and gain_usd <= -1500.0 and trend in {"DOWNTREND", "BELOW_50D"}:
+        return "TAX_LOSS_HARVEST_OR_TRIM", flags
+    if pos.get("optionable_lot_contracts", 0) >= 1 and trend in {"UPTREND", "RECOVERING", "PULLBACK_IN_UPTREND", "ABOVE_50D"}:
+        return "HOLD_OR_COVERED_CALL", flags
+    return "HOLD_WATCH", flags
+
+
+def _screen_overlap_map(candidates_payload: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    if not candidates_payload:
+        return out
+    for bk in ("bucket_1", "bucket_2", "bucket_3"):
+        for c in (candidates_payload.get("buckets") or {}).get(bk) or []:
+            t = str(c.get("ticker", "")).upper()
+            if t:
+                out[t] = {
+                    "bucket": int(c.get("bucket", 0)),
+                    "direction": str(c.get("direction", "")),
+                    "score": c.get("score"),
+                    "ref_price": c.get("ref_price"),
+                    "stop_price": c.get("stop_price"),
+                    "target_price": c.get("target_price"),
+                }
+    return out
+
+
+def build_portfolio_analysis(
+    positions_path: Path,
+    as_of: dt.date | None = None,
+    cfg: UniverseConfig | None = None,
+    core_min_usd: float = DEFAULT_CORE_MIN_USD,
+    taxable: bool = True,
+    refresh_market: bool = True,
+    include_options: bool = True,
+    candidates_payload: dict[str, Any] | None = None,
+    cache_records: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Parse holdings, refresh live data for core positions, and compute deterministic risk & tax analytics."""
+    config = cfg or load_universe_config()
+    run_day = as_of or dt.date.today()
+    parsed = parse_positions_csv(positions_path, cfg=config)
+    holdings = parsed["holdings"]
+    cash_usd = parsed["cash_usd"]
+    overlap_map = _screen_overlap_map(candidates_payload)
+
+    # Identify core tickers that need live market data
+    core_symbols = [
+        h["symbol"]
+        for h in holdings
+        if (not h["delisted_or_corp_action"]) and h["csv_market_value"] >= core_min_usd
+    ]
+
+    market_by_sym: dict[str, dict[str, Any]] = {}
+    options_by_sym: dict[str, dict[str, Any]] = {}
+
+    if cache_records:
+        for sym in core_symbols:
+            rec = cache_records.get(sym)
+            if rec and isinstance(rec.get("market"), dict):
+                market_by_sym[sym] = dict(rec["market"])
+            if rec and isinstance(rec.get("options_flow"), dict) and rec["options_flow"].get("source") != "skipped":
+                options_by_sym[sym] = dict(rec["options_flow"])
+
+    if refresh_market and core_symbols:
+        missing = [s for s in core_symbols if s not in market_by_sym]
+        if missing:
+            snaps: dict[str, MarketSnapshot] = fetch_batch_market_snapshots(missing)
+            for sym, snap in snaps.items():
+                market_by_sym[sym] = snap.to_dict()
+
+    # Apply live prices when available, otherwise fall back to CSV snapshot price
+    enriched: list[dict[str, Any]] = []
+    for h in holdings:
+        item = dict(h)
+        sym = item["symbol"]
+        m = market_by_sym.get(sym) or {}
+        live_close = float(m["close"]) if m.get("close") else item["csv_price"]
+        item["price_source"] = f"live ({m.get('as_of')})" if m.get("close") else "positions_csv"
+        item["live_price"] = round(live_close, 4) if live_close is not None else None
+        if live_close is not None and not item["delisted_or_corp_action"]:
+            live_mv = round(item["qty"] * live_close, 2)
+        else:
+            live_mv = item["csv_market_value"]
+        item["live_market_value"] = live_mv
+        cb = item.get("cost_basis")
+        if cb is not None:
+            item["live_gain_usd"] = round(live_mv - cb, 2)
+            item["live_gain_pct"] = round((live_mv - cb) / cb * 100.0, 2) if cb > 0 else None
+        else:
+            item["live_gain_usd"] = item["csv_gain_usd"]
+            item["live_gain_pct"] = item["csv_gain_pct"]
+        item["technicals"] = _technical_posture(live_close, m) if m else {}
+        item["sector"] = m.get("sector")
+        item["industry"] = m.get("industry")
+        item["market_cap"] = m.get("market_cap")
+        item["screen_overlap"] = overlap_map.get(sym)
+        enriched.append(item)
+
+    # Fetch options flow for optionable core positions (100+ shares, non-ADR/OTC)
+    if refresh_market and include_options:
+        for item in enriched:
+            sym = item["symbol"]
+            if (
+                sym in core_symbols
+                and item.get("optionable_lot_contracts", 0) >= 1
+                and item.get("live_price")
+                and sym not in options_by_sym
+            ):
+                try:
+                    options_by_sym[sym] = fetch_options_flow(sym, float(item["live_price"]), run_day, max_expirations=2)
+                except Exception:
+                    pass
+    for item in enriched:
+        if item["symbol"] in options_by_sym:
+            opt = options_by_sym[item["symbol"]]
+            has_opt = bool(opt.get("has_options"))
+            item["options_flow"] = {
+                "has_options": has_opt,
+                "flow_bias": opt.get("flow_bias"),
+                "put_call_volume_ratio": opt.get("put_call_volume_ratio"),
+                "atm_iv": opt.get("atm_iv"),
+                "options_liquid": opt.get("options_liquid"),
+                "avg_atm_spread_pct": opt.get("avg_atm_spread_pct"),
+            }
+            if not has_opt:
+                item["optionable_lot_contracts"] = 0
+
+    total_invested_mv = round(sum(p["live_market_value"] for p in enriched), 2)
+    total_account_value = round(total_invested_mv + cash_usd, 2)
+    total_cost_basis = round(sum(p["cost_basis"] for p in enriched if p.get("cost_basis") is not None), 2)
+    net_unrealized_usd = round(
+        sum(p["live_gain_usd"] for p in enriched if p.get("live_gain_usd") is not None), 2
+    )
+    net_unrealized_pct = round(net_unrealized_usd / total_cost_basis * 100.0, 2) if total_cost_basis > 0 else None
+    total_gains_usd = round(
+        sum(p["live_gain_usd"] for p in enriched if (p.get("live_gain_usd") or 0.0) > 0), 2
+    )
+    total_losses_usd = round(
+        sum(p["live_gain_usd"] for p in enriched if (p.get("live_gain_usd") or 0.0) < 0), 2
+    )
+
+    for p in enriched:
+        p["live_weight_pct"] = round(p["live_market_value"] / total_account_value * 100.0, 2) if total_account_value > 0 else 0.0
+
+    conflicts = detect_conflicting_pairs(enriched)
+    conflict_syms = {c["long_symbol"] for c in conflicts} | {c["inverse_symbol"] for c in conflicts}
+
+    year_end = dt.date(run_day.year, 12, 31)
+    days_left_tax_year = max((year_end - run_day).days, 0)
+    wash_sale_clear_date = (run_day + dt.timedelta(days=31)).isoformat()
+
+    core_positions: list[dict[str, Any]] = []
+    small_positions: list[dict[str, Any]] = []
+    for p in enriched:
+        action, flags = _preliminary_classification(p, conflict_syms, days_left_tax_year)
+        p["preliminary_action"] = action
+        p["flags"] = flags
+        if (not p["delisted_or_corp_action"]) and max(p["live_market_value"], p["csv_market_value"]) >= core_min_usd:
+            core_positions.append(p)
+        else:
+            small_positions.append(p)
+
+    core_positions.sort(key=lambda x: x["live_market_value"], reverse=True)
+    small_positions.sort(key=lambda x: (not x["delisted_or_corp_action"], x.get("live_gain_usd") or 0.0))
+
+    # Structural diagnostics
+    concentrated = [
+        {"symbol": p["symbol"], "weight_pct": p["live_weight_pct"], "market_value": p["live_market_value"]}
+        for p in core_positions
+        if p["live_weight_pct"] >= DEFAULT_CONCENTRATION_PCT
+    ]
+    top3_weight = round(sum(p["live_weight_pct"] for p in core_positions[:3]), 2)
+    top5_weight = round(sum(p["live_weight_pct"] for p in core_positions[:5]), 2)
+
+    decay_positions = [p for p in enriched if p["leveraged_or_decaying"]]
+    decay_mv = round(sum(p["live_market_value"] for p in decay_positions), 2)
+    decay_loss = round(sum(p["live_gain_usd"] for p in decay_positions if p.get("live_gain_usd") is not None), 2)
+
+    bankrupt_or_corp = [p for p in small_positions if p["delisted_or_corp_action"]]
+    leveraged_dust = [p for p in small_positions if (not p["delisted_or_corp_action"]) and p["leveraged_or_decaying"]]
+    tax_loss_dust = [
+        p for p in small_positions
+        if (not p["delisted_or_corp_action"]) and (not p["leveraged_or_decaying"]) and (p.get("live_gain_usd") or 0.0) < 0
+    ]
+    small_winners = [
+        p for p in small_positions
+        if (not p["delisted_or_corp_action"]) and (not p["leveraged_or_decaying"]) and (p.get("live_gain_usd") or 0.0) >= 0
+    ]
+
+    winners_sorted = sorted(
+        [p for p in core_positions if (p.get("live_gain_usd") or 0.0) > 0],
+        key=lambda x: x["live_gain_usd"],
+        reverse=True,
+    )
+    losers_sorted = sorted(
+        [p for p in enriched if (p.get("live_gain_usd") or 0.0) < 0 and not p["delisted_or_corp_action"]],
+        key=lambda x: x["live_gain_usd"],
+    )
+
+    return {
+        "run_date": run_day.isoformat(),
+        "positions_source": str(positions_path),
+        "account_label": parsed["account_label"],
+        "csv_as_of": parsed["as_of_raw"],
+        "taxable_account": taxable,
+        "core_min_usd": core_min_usd,
+        "summary": {
+            "total_account_value": total_account_value,
+            "invested_market_value": total_invested_mv,
+            "cash_usd": cash_usd,
+            "cash_pct": round(cash_usd / total_account_value * 100.0, 2) if total_account_value > 0 else 0.0,
+            "total_cost_basis": total_cost_basis,
+            "net_unrealized_usd": net_unrealized_usd,
+            "net_unrealized_pct": net_unrealized_pct,
+            "total_unrealized_gains_usd": total_gains_usd,
+            "total_unrealized_losses_usd": total_losses_usd,
+            "position_count": len(enriched),
+            "core_count": len(core_positions),
+            "core_value_usd": round(sum(p["live_market_value"] for p in core_positions), 2),
+            "core_weight_pct": round(sum(p["live_weight_pct"] for p in core_positions), 2),
+            "small_count": len(small_positions),
+            "small_value_usd": round(sum(p["live_market_value"] for p in small_positions), 2),
+            "delisted_count": len(bankrupt_or_corp),
+        },
+        "risk_diagnostics": {
+            "concentrated_positions": concentrated,
+            "top3_weight_pct": top3_weight,
+            "top5_weight_pct": top5_weight,
+            "conflicting_pairs": conflicts,
+            "leveraged_decay_summary": {
+                "count": len(decay_positions),
+                "symbols": [p["symbol"] for p in decay_positions],
+                "market_value": decay_mv,
+                "unrealized_usd": decay_loss,
+            },
+            "tax_calendar": {
+                "taxable": taxable,
+                "tax_year": run_day.year,
+                "days_left_in_tax_year": days_left_tax_year,
+                "wash_sale_clear_date": wash_sale_clear_date,
+                "harvestable_losses_usd": round(abs(total_losses_usd), 2),
+                "offsettable_gains_usd": total_gains_usd,
+                "bankrupt_or_corp_cost_basis_usd": round(
+                    sum(p["cost_basis"] for p in bankrupt_or_corp if p.get("cost_basis") is not None), 2
+                ),
+            },
+            "top_winners": [
+                {"symbol": p["symbol"], "gain_usd": p["live_gain_usd"], "gain_pct": p["live_gain_pct"],
+                 "market_value": p["live_market_value"]}
+                for p in winners_sorted[:5]
+            ],
+            "top_losers": [
+                {"symbol": p["symbol"], "gain_usd": p["live_gain_usd"], "gain_pct": p["live_gain_pct"],
+                 "market_value": p["live_market_value"]}
+                for p in losers_sorted[:8]
+            ],
+            "screen_overlaps": [
+                {"symbol": p["symbol"], **p["screen_overlap"]}
+                for p in enriched
+                if p.get("screen_overlap")
+            ],
+        },
+        "core_positions": core_positions,
+        "small_positions": small_positions,
+        "small_cleanup_groups": {
+            "bankrupt_or_corp_action": [
+                {"symbol": p["symbol"], "description": p["description"], "qty": p["qty"],
+                 "market_value": p["live_market_value"], "cost_basis": p["cost_basis"], "gain_usd": p["live_gain_usd"]}
+                for p in bankrupt_or_corp
+            ],
+            "leveraged_or_decaying_dust": [
+                {"symbol": p["symbol"], "description": p["description"], "market_value": p["live_market_value"],
+                 "cost_basis": p["cost_basis"], "gain_usd": p["live_gain_usd"], "gain_pct": p["live_gain_pct"]}
+                for p in leveraged_dust
+            ],
+            "tax_loss_cleanup": [
+                {"symbol": p["symbol"], "description": p["description"], "market_value": p["live_market_value"],
+                 "cost_basis": p["cost_basis"], "gain_usd": p["live_gain_usd"], "gain_pct": p["live_gain_pct"]}
+                for p in tax_loss_dust
+            ],
+            "small_winners_or_keepers": [
+                {"symbol": p["symbol"], "description": p["description"], "market_value": p["live_market_value"],
+                 "cost_basis": p["cost_basis"], "gain_usd": p["live_gain_usd"], "gain_pct": p["live_gain_pct"]}
+                for p in small_winners
+            ],
+        },
+    }
+
+
+def render_deterministic_portfolio_markdown(analysis: dict[str, Any]) -> str:
+    """Fallback Markdown for ## Portfolio Action Plan built strictly from verified portfolio JSON."""
+    s = analysis["summary"]
+    rd = analysis["risk_diagnostics"]
+    tax = rd["tax_calendar"]
+    net_pct_s = f"{s['net_unrealized_pct']:+.1f}%" if s.get("net_unrealized_pct") is not None else "n/a"
+    lines: list[str] = [
+        f"- **Account Snapshot**: ${s['total_account_value']:,.2f} total value "
+        f"(${s['invested_market_value']:,.2f} invested + ${s['cash_usd']:,.2f} cash / {s['cash_pct']:.1f}%), "
+        f"cost basis ${s['total_cost_basis']:,.2f}, net unrealized ${s['net_unrealized_usd']:+,.2f} "
+        f"({net_pct_s}). {s['core_count']} core holdings (${analysis.get('core_min_usd', 1000):,.0f}+, "
+        f"{s['core_weight_pct']:.1f}% of account) and {s['small_count']} small or delisted lots."
+    ]
+    for c in rd.get("conflicting_pairs") or []:
+        lines.append(f"- **Priority 1 — Unwind Conflicting Hedge**: {c['summary']}")
+    dec = rd.get("leveraged_decay_summary") or {}
+    if dec.get("count"):
+        lines.append(
+            f"- **Volatility-Decay Drag**: {dec['count']} leveraged/inverse/VIX products "
+            f"({', '.join(dec['symbols'])}) hold ${dec['market_value']:,.2f} with ${dec['unrealized_usd']:+,.2f} "
+            f"unrealized loss. Daily reset erodes capital over multi-week holds."
+        )
+    if rd.get("concentrated_positions"):
+        conc_s = ", ".join(f"{c['symbol']} ({c['weight_pct']:.1f}%)" for c in rd["concentrated_positions"])
+        lines.append(
+            f"- **Concentration Risk**: {conc_s}. Top 3 positions equal {rd['top3_weight_pct']:.1f}% of the account."
+        )
+    if tax.get("taxable"):
+        lines.append(
+            f"- **Year-End Tax-Loss Window ({tax['tax_year']})**: {tax['days_left_in_tax_year']} days left in "
+            f"{tax['tax_year']}. ${tax['harvestable_losses_usd']:,.2f} in unrealized losses can offset "
+            f"${tax['offsettable_gains_usd']:,.2f} in unrealized gains plus up to $3,000 of ordinary income "
+            f"(excess carries forward). Wait until after {tax['wash_sale_clear_date']} to re-enter any harvested "
+            f"security to avoid a 30-day wash sale."
+        )
+    lines.append("")
+    lines.append("**Core Holdings — Action Queue**")
+    for p in analysis.get("core_positions") or []:
+        tech = p.get("technicals") or {}
+        sup = f"support ${tech['support_level']:.2f}" if tech.get("support_level") else "support n/a"
+        res = f"resistance ${tech['resistance_level']:.2f}" if tech.get("resistance_level") else "resistance n/a"
+        px_s = f"${p['live_price']:.2f}" if p.get("live_price") is not None else "n/a"
+        avg_s = f"${p['avg_cost']:.2f}" if p.get("avg_cost") is not None else "n/a"
+        g_usd = f"${p['live_gain_usd']:+,.2f}" if p.get("live_gain_usd") is not None else "n/a"
+        g_pct = f"{p['live_gain_pct']:+.1f}%" if p.get("live_gain_pct") is not None else "n/a"
+        lines.append(
+            f"- **{p['symbol']} ({p['preliminary_action'].replace('_', ' ')})**: "
+            f"${p['live_market_value']:,.2f} ({p['live_weight_pct']:.1f}% acct), price {px_s} vs "
+            f"avg cost {avg_s}, P&L {g_usd} ({g_pct}). "
+            f"Trend: {tech.get('trend', 'UNKNOWN')}; {sup}; {res}."
+        )
+    small = analysis.get("small_cleanup_groups") or {}
+    lines.append("")
+    lines.append(
+        f"**Small & Delisted Lots Cleanup**: {len(small.get('bankrupt_or_corp_action') or [])} bankrupt/merger lots "
+        f"(${tax['bankrupt_or_corp_cost_basis_usd']:,.2f} cost basis for worthless-security review), "
+        f"{len(small.get('leveraged_or_decaying_dust') or [])} leveraged dust ETFs, "
+        f"{len(small.get('tax_loss_cleanup') or [])} small losing lots, and "
+        f"{len(small.get('small_winners_or_keepers') or [])} small winners."
+    )
+    lines.append(
+        "- *Research and tax-awareness summary only — not personalized financial or tax advice. Verify lot-level cost "
+        "basis and 30-day wash-sale dates with your broker or tax advisor before acting.*"
+    )
+    return "\n".join(lines)
+
+
+def default_positions_path(data_dir: Path | None = None) -> Path:
+    return (data_dir or DATA_DIR) / "positions.csv"

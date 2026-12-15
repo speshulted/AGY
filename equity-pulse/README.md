@@ -39,6 +39,7 @@ Strictly **research-only** daily US equity screening, multi-agent filing synthes
 
 ## Multi-Agent Workflow & Scheduling
 
+- **Portfolio Action Plan (Optional)**: Save a brokerage positions CSV to `data/positions.csv`. Run `python -m src.cli analyze-portfolio` to refresh core holdings (`$1,000+`), chart levels, options flow, conflicting-hedge checks, volatility-decay alerts, and taxable-account wash-sale windows. When `data/positions.csv` exists, `workflows/daily_scan.py` automatically runs `portfolio-analyst` and embeds `## Portfolio Action Plan` in the daily brief and HTML dashboard (`GOOG` stays blocked from the new-idea screen while reviewed in the portfolio section).
 - **Antigravity Workflow**: Run `workflows/daily_scan.py` via `run_workflow` to execute Stage 1 (grade, ingest with feed-outage check, screen, enrich, shadow baseline), Stage 2 (one `catalyst-swing-analyst` / `forensic-fundamental-analyst` pass per candidate in screen-score order, plus the `open-picks-checker` news check), and Stage 3 (`risk-critic` + `repair-report` + `validate-report` + ledger recording + HTML + run log + mobile push). See [docs/INTEGRATION_2026-12-10.md](docs/INTEGRATION_2026-12-10.md) for the improvements ported from the colleague fork.
 - **Schedule (07:30 ET Weekdays)**:
   - Windows Task Scheduler: `.\scripts\install_schedule.ps1` (pass `-DryRun` to preview)

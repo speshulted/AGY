@@ -331,6 +331,132 @@ def _md_section_html(report_text: str, heading: str, title: str) -> str:
     return f'<section class="panel"><h2>{_esc(title)}</h2><ul class="rej-list">{items}</ul></section>'
 
 
+def _portfolio_panel_html(report_text: str, portfolio_payload: dict[str, Any] | None = None) -> str:
+    """Render the Portfolio Action Plan panel from verified portfolio JSON + analyst Markdown."""
+    body = _md_section(report_text, "Portfolio Action Plan")
+    if not portfolio_payload and not body:
+        return ""
+
+    parts: list[str] = []
+    if portfolio_payload:
+        s = portfolio_payload.get("summary") or {}
+        rd = portfolio_payload.get("risk_diagnostics") or {}
+        tax = rd.get("tax_calendar") or {}
+        net_usd = s.get("net_unrealized_usd") or 0.0
+        net_pct = s.get("net_unrealized_pct")
+        net_cls = "kpi-long" if net_usd >= 0 else "kpi-short"
+        net_str = f"${net_usd:+,.0f}" + (f" ({net_pct:+.1f}%)" if net_pct is not None else "")
+        parts.append(
+            '<div class="port-kpi-row">'
+            f'<div class="port-kpi"><div class="kpi-lbl">Account Value</div><div class="port-kpi-val">${(s.get("total_account_value") or 0):,.2f}</div></div>'
+            f'<div class="port-kpi"><div class="kpi-lbl">Unrealized P&amp;L</div><div class="port-kpi-val {net_cls}">{_esc(net_str)}</div></div>'
+            f'<div class="port-kpi"><div class="kpi-lbl">Unrealized Gains / Losses</div><div class="port-kpi-val">${(s.get("total_unrealized_gains_usd") or 0):+,.0f} / ${(s.get("total_unrealized_losses_usd") or 0):+,.0f}</div></div>'
+            f'<div class="port-kpi"><div class="kpi-lbl">Tax Year ({tax.get("tax_year", "")})</div><div class="port-kpi-val kpi-accent">{tax.get("days_left_in_tax_year", "n/a")}d left</div></div>'
+            f'<div class="port-kpi"><div class="kpi-lbl">Holdings</div><div class="port-kpi-val">{s.get("core_count", 0)} core · {s.get("small_count", 0)} small</div></div>'
+            '</div>'
+        )
+        alerts: list[str] = []
+        for c in rd.get("conflicting_pairs") or []:
+            alerts.append(f"<strong>Conflicting Hedge ({_esc(c['inverse_symbol'])} vs {_esc(c['long_symbol'])}):</strong> {_esc(c['summary'])}")
+        dec = rd.get("leveraged_decay_summary") or {}
+        if dec.get("count"):
+            alerts.append(
+                f"<strong>Daily-Reset Decay Drag ({dec['count']} ETFs):</strong> {_esc(', '.join(dec.get('symbols') or []))} "
+                f"hold ${(dec.get('market_value') or 0):,.2f} with ${(dec.get('unrealized_usd') or 0):+,.2f} unrealized P&amp;L."
+            )
+        conc = rd.get("concentrated_positions") or []
+        if conc:
+            conc_txt = ", ".join(f"{c['symbol']} {c['weight_pct']:.1f}%" for c in conc)
+            alerts.append(f"<strong>Concentration:</strong> {_esc(conc_txt)} (top 3 = {rd.get('top3_weight_pct', 0):.1f}% of account).")
+        if tax.get("taxable"):
+            alerts.append(
+                f"<strong>Taxable Account Window:</strong> Wait until after {_esc(tax.get('wash_sale_clear_date', ''))} "
+                "to re-enter any harvested security to avoid a 30-day wash sale."
+            )
+        if alerts:
+            parts.append('<div class="port-alerts">' + "".join(f'<div class="port-alert">{a}</div>' for a in alerts) + "</div>")
+
+        core = portfolio_payload.get("core_positions") or []
+        if core:
+            rows = []
+            for p in core:
+                act = str(p.get("preliminary_action") or "HOLD_WATCH").replace("_", " ")
+                act_cls = (
+                    "verdict-bad"
+                    if any(w in act for w in ("UNWIND", "CUT", "EXIT", "HARVEST"))
+                    else ("verdict-ok" if "PROFIT" in act else "verdict-wait")
+                )
+                g_usd = p.get("live_gain_usd")
+                g_pct = p.get("live_gain_pct")
+                g_cls = "kpi-long" if (g_usd or 0) >= 0 else "kpi-short"
+                g_str = (f"${g_usd:+,.0f} ({g_pct:+.1f}%)" if g_usd is not None and g_pct is not None else "n/a")
+                px = p.get("live_price")
+                avg = p.get("avg_cost")
+                px_str = f"${px:.2f} / ${avg:.2f}" if px is not None and avg is not None else (f"${px:.2f}" if px is not None else "n/a")
+                tech = p.get("technicals") or {}
+                sup = f"Sup ${tech['support_level']:.2f}" if tech.get("support_level") else "Sup n/a"
+                res = f"Res ${tech['resistance_level']:.2f}" if tech.get("resistance_level") else "Res n/a"
+                trend_s = f"{str(tech.get('trend', 'UNKNOWN')).replace('_', ' ')} · {sup} · {res}"
+                yahoo = f"https://finance.yahoo.com/quote/{quote(str(p['symbol']))}"
+                rows.append(
+                    f'<tr><td><a class="tk-link" href="{_esc(yahoo)}" target="_blank" rel="noopener"><strong>{_esc(p["symbol"])}</strong></a></td>'
+                    f'<td><span class="verdict {act_cls}">{_esc(act)}</span></td>'
+                    f'<td>${(p.get("live_market_value") or 0):,.2f}</td>'
+                    f'<td>{(p.get("live_weight_pct") or 0):.1f}%</td>'
+                    f'<td>{_esc(px_str)}</td>'
+                    f'<td class="{g_cls}">{_esc(g_str)}</td>'
+                    f'<td class="muted">{_esc(trend_s)}</td></tr>'
+                )
+            parts.append(
+                '<div class="table-wrap" style="margin-bottom:16px;"><table><thead>'
+                '<tr><th>Ticker</th><th>Priority Tag</th><th>Value</th><th>% Acct</th><th>Price / Avg</th><th>Unrealized P&amp;L</th><th>Trend &amp; Chart Levels</th></tr>'
+                '</thead><tbody>' + "".join(rows) + "</tbody></table></div>"
+            )
+
+    if body:
+        items_html: list[str] = []
+        for raw_ln in body.splitlines():
+            ln = raw_ln.strip()
+            if not ln or ln == "---" or ln.startswith("|---"):
+                continue
+            if re.match(r"^\*\*[^*]+\*\*$", ln):
+                items_html.append(f'<h3 class="port-subhead">{_esc(ln.strip("*"))}</h3>')
+            else:
+                clean = re.sub(r"^\s*(?:[-*]|\d+\.)\s+", "", ln)
+                items_html.append(f'<div class="port-item">{_rich(clean)}</div>')
+        if items_html:
+            parts.append('<div class="port-plan">' + "".join(items_html[:120]) + "</div>")
+
+    if portfolio_payload:
+        small = portfolio_payload.get("small_positions") or []
+        if small:
+            s_rows = []
+            for p in small:
+                tag = (
+                    "Bankrupt / Merger"
+                    if p.get("delisted_or_corp_action")
+                    else ("Leveraged Dust" if p.get("leveraged_or_decaying") else ("Tax-Loss Dust" if (p.get("live_gain_usd") or 0) < 0 else "Small Winner"))
+                )
+                g_usd = p.get("live_gain_usd")
+                cb = p.get("cost_basis")
+                s_rows.append(
+                    f'<tr><td><strong>{_esc(p["symbol"])}</strong></td>'
+                    f'<td>{_esc(tag)}</td>'
+                    f'<td>${(p.get("live_market_value") or 0):,.2f}</td>'
+                    f'<td>{f"${cb:,.2f}" if cb is not None else "n/a"}</td>'
+                    f'<td>{f"${g_usd:+,.2f}" if g_usd is not None else "n/a"}</td>'
+                    f'<td class="muted">{_esc((p.get("description") or "")[:48])}</td></tr>'
+                )
+            parts.append(
+                f'<details class="port-details"><summary>Small Lots, Leveraged Dust &amp; Delisted Cleanup ({len(small)} holdings)</summary>'
+                '<div class="table-wrap" style="margin-top:10px;"><table><thead>'
+                '<tr><th>Symbol</th><th>Group</th><th>Value</th><th>Cost Basis</th><th>Gain / Loss</th><th>Description</th></tr>'
+                '</thead><tbody>' + "".join(s_rows) + "</tbody></table></div></details>"
+            )
+
+    return '<section class="panel port-panel" style="margin-top:26px;"><h2>Portfolio Action Plan</h2>' + "".join(parts) + "</section>"
+
+
 def _render_card_html(c: dict[str, Any]) -> str:
     is_long = c["direction"] == "LONG"
     badge_cls = "badge-long" if is_long else "badge-short"
@@ -734,6 +860,7 @@ def render_report_html(
     candidates_payload: dict[str, Any] | None = None,
     available_dates: list[str] | None = None,
     ctx: dict[str, Any] | None = None,
+    portfolio_payload: dict[str, Any] | None = None,
 ) -> str:
     """Render a daily Markdown report + candidates JSON into a standalone graphic HTML dashboard.
 
@@ -874,6 +1001,8 @@ def render_report_html(
 
     <h2 class="section-title"><span class="dot dot-short"></span> Short Recommendations</h2>
     <section class="cards-grid" id="short-grid">{short_html}</section>
+
+    {_portfolio_panel_html(report_text, portfolio_payload)}
 
     <section class="panel" style="margin-top:26px;">
       <h2>Scorecard: do the picks beat holding IWM, after costs?</h2>
@@ -1084,6 +1213,19 @@ def render_report_html(
     .sc-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); gap: 16px; }}
     .sc-bucket h3 {{ margin: 0 0 6px; font-size: 1rem; color: var(--accent); }}
     .sc-line {{ font-size: 0.85rem; margin-bottom: 6px; color: #cbd5e1; }}
+    .port-kpi-row {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 10px; margin-bottom: 14px; }}
+    .port-kpi {{ background: #0f172a; border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }}
+    .port-kpi-val {{ font-size: 1.15rem; font-weight: 800; margin-top: 2px; }}
+    .port-alerts {{ display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }}
+    .port-alert {{
+      background: rgba(245, 158, 11, 0.12); border-left: 3px solid var(--warn);
+      padding: 8px 12px; border-radius: 6px; font-size: 0.86rem; color: #fde68a;
+    }}
+    .port-plan {{ display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }}
+    .port-subhead {{ margin: 12px 0 4px; font-size: 0.96rem; color: var(--accent); }}
+    .port-item {{ font-size: 0.88rem; color: #e2e8f0; padding-left: 10px; border-left: 2px solid var(--border); }}
+    .port-details {{ margin-top: 14px; background: #0f172a; border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }}
+    .port-details summary {{ cursor: pointer; font-weight: 700; color: var(--accent); font-size: 0.88rem; }}
   </style>
 </head>
 <body>
@@ -1130,6 +1272,7 @@ def write_report_dashboard(
     candidates_path: Path | None = None,
     output_dir: Path = REPORTS_DIR,
     ctx: dict[str, Any] | None = None,
+    portfolio_path: Path | None = None,
 ) -> tuple[Path, Path]:
     """Write `reports/YYYY-MM-DD.html` and update `reports/index.html` to the latest dashboard."""
     rep_path = Path(report_path)
@@ -1140,12 +1283,17 @@ def write_report_dashboard(
     candidates_payload: dict[str, Any] | None = None
     if candidates_path and Path(candidates_path).exists():
         candidates_payload = json.loads(Path(candidates_path).read_text(encoding="utf-8"))
+    portfolio_payload: dict[str, Any] | None = None
+    if portfolio_path and Path(portfolio_path).exists():
+        portfolio_payload = json.loads(Path(portfolio_path).read_text(encoding="utf-8"))
 
     run_date = rep_path.stem
     existing_dates = sorted(
         {p.stem for p in out_dir.glob("????-??-??.html")} | {run_date}
     )
-    html_doc = render_report_html(report_text, candidates_payload, available_dates=existing_dates, ctx=ctx)
+    html_doc = render_report_html(
+        report_text, candidates_payload, available_dates=existing_dates, ctx=ctx, portfolio_payload=portfolio_payload
+    )
     return write_html_pages(html_doc, run_date, out_dir)
 
 

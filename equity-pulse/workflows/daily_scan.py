@@ -46,6 +46,8 @@ if args.get("reports_dir"):
 data_dir = Path(os.environ.get("EP_DATA_DIR") or repo_root / "data")
 reports_dir = Path(os.environ.get("EP_REPORTS_DIR") or repo_root / "reports")
 candidates_path = data_dir / f"candidates_{run_date}.json"
+portfolio_csv = Path(args["positions_csv"]) if args.get("positions_csv") else (data_dir / "positions.csv")
+portfolio_json = data_dir / f"portfolio_{run_date}.json"
 report_path = reports_dir / f"{run_date}.md"
 work_dir = data_dir / "work" / run_date
 work_dir.mkdir(parents=True, exist_ok=True)
@@ -95,7 +97,7 @@ async def log_run(outcome: str, **kw) -> None:
                   f"Log run line ({outcome})", check=False)
 
 
-def plain_page(summary: str, payload=None, open_check: str | None = None) -> str:
+def plain_page(summary: str, payload=None, open_check: str | None = None, portfolio_md: str | None = None) -> str:
     """A brief with no cards (feed outage or empty screen) that still carries every mandatory section."""
     acc = (payload or {}).get("previous_day_accuracy") or {}
     prior = acc.get("plain_english_summary") or "No prior-day recommendations were recorded."
@@ -106,6 +108,8 @@ def plain_page(summary: str, payload=None, open_check: str | None = None) -> str
              "## Prior-Day Recommendation Accuracy Review\n" + prior + "\n" + (closed and "\n" + closed)]
     if open_check:
         parts.append("## Open Picks Check\n" + open_check.strip() + "\n")
+    if portfolio_md:
+        parts.append("## Portfolio Action Plan\n" + portfolio_md.strip() + "\n")
     parts += ["## Investing Recommendations (Long)\nNo Investing (Long) setups today.\n",
               "## Short Recommendations\nNo Short setups today.\n"]
     return "\n".join(parts)
@@ -163,6 +167,19 @@ if rc != 0:
     log(f"warning: enrichment failed; analysts will see 'not available' industry figures: {err[-300:]}")
 await run_cli(["record-shadow", "--candidates", candidates_path, "--date", run_date],
               "Record screen-alone baseline rows", check=False)
+
+portfolio_fallback_md = work_dir / "portfolio_fallback.md"
+has_portfolio = False
+if portfolio_csv.exists():
+    rc_p, _, err_p = await run_cli(
+        ["analyze-portfolio", "--date", run_date, "--positions", portfolio_csv, "--candidates", candidates_path,
+         "--output", portfolio_json, "--write-markdown", portfolio_fallback_md],
+        "Analyze current portfolio holdings (live prices, options, tax & risk diagnostics)", check=False)
+    has_portfolio = rc_p == 0 and portfolio_json.exists()
+    if not has_portfolio:
+        log(f"warning: portfolio analysis failed: {err_p[-300:]}")
+else:
+    log(f"No portfolio file at {portfolio_csv}; skipping Portfolio Action Plan")
 
 payload = json.loads(candidates_path.read_text(encoding="utf-8"))
 cands = [c for k in ("bucket_1", "bucket_2", "bucket_3") for c in (payload.get("buckets", {}).get(k) or [])]
@@ -224,21 +241,63 @@ async def open_picks_check():
     return text.strip()
 
 
+async def portfolio_review():
+    if not has_portfolio:
+        return None
+    spec = specs / "portfolio-analyst.md"
+    port_data = json.loads(portfolio_json.read_text(encoding="utf-8"))
+    brief_input = {
+        "run_date": run_date,
+        "macro": payload.get("macro"),
+        "portfolio": {
+            k: port_data[k]
+            for k in ("account_label", "csv_as_of", "taxable_account", "core_min_usd", "summary",
+                      "risk_diagnostics", "core_positions", "small_cleanup_groups")
+            if k in port_data
+        },
+    }
+    try:
+        text = await agent(
+            f"Follow the role spec in `{spec}` exactly (read it first). Do not edit any file. Return the "
+            "Markdown body for `## Portfolio Action Plan` via finish (no `#`, `##`, or `###` headings).\n\n"
+            "# portfolio JSON\n```json\n" + json.dumps(brief_input, indent=2, default=str) + "\n```\n",
+            schema={"type": "string"}, role="Portfolio Action Plan Analyst", type_name="self")
+        if text and text.strip():
+            return text.strip()
+    except Exception as exc:
+        log(f"warning: portfolio analyst failed (using deterministic fallback): {exc}")
+    if portfolio_fallback_md.exists():
+        return portfolio_fallback_md.read_text(encoding="utf-8").strip()
+    return None
+
+
+portfolio_html_args = ["--portfolio", portfolio_json] if has_portfolio else []
+
 if not written:
-    check_text = await open_picks_check()
+    check_text, port_text = await parallel(
+        ["open_picks", "portfolio"],
+        lambda k: open_picks_check() if k == "open_picks" else portfolio_review(),
+    )
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(plain_page("No stocks passed today's screen, so there are no new research ideas today.",
-                                      payload, check_text), encoding="utf-8")
+                                      payload, check_text, port_text), encoding="utf-8")
     await run_cli(["validate-report", "--report", report_path, "--candidates", candidates_path], "Validate empty brief")
-    await run_cli(["render-html", "--report", report_path, "--candidates", candidates_path], "Render HTML dashboard")
+    await run_cli(["render-html", "--report", report_path, "--candidates", candidates_path, *portfolio_html_args],
+                  "Render HTML dashboard")
     await run_cli(["mark-closes-reported", "--candidates", candidates_path, "--date", run_date],
                   "Mark reported closes", check=False)
     await log_run("screen_empty", universe=universe_n, with_bars=with_bars_n, candidates=0, grade_failed=grade_failed)
     await run_cli(["notify", "--report", report_path, *dry_run_args], "Dispatch daily mobile digest")
     log(f"Daily scan complete (screen empty): {report_path}")
 else:
-    results = await parallel([*written, None], lambda c: analyst(c) if c is not None else open_picks_check())
-    outs, check_text = results[:-1], results[-1]
+    tasks_stage2 = [*written, "__OPEN_PICKS__", "__PORTFOLIO__"]
+    results = await parallel(
+        tasks_stage2,
+        lambda item: open_picks_check() if item == "__OPEN_PICKS__" else (
+            portfolio_review() if item == "__PORTFOLIO__" else analyst(item)
+        ),
+    )
+    outs, check_text, port_text = results[:-2], results[-2], results[-1]
     failed = [c for c, ok, _ in outs if not ok]
     good = [(c, t) for c, ok, t in outs if ok]
     if not good:
@@ -279,6 +338,8 @@ else:
                        "(lower screen score)." for c in over]
     open_file = work_dir / "open_picks_check.md"
     open_file.write_text(check_text or "", encoding="utf-8")
+    portfolio_file = work_dir / "portfolio_action_plan.md"
+    portfolio_file.write_text(port_text or "", encoding="utf-8")
 
     async def repair_and_validate() -> tuple:
         rep_args = ["repair-report", "--report", report_path, "--candidates", candidates_path]
@@ -286,6 +347,8 @@ else:
             rep_args += ["--rejected", ln]
         if check_text:
             rep_args += ["--open-picks-file", open_file]
+        if port_text:
+            rep_args += ["--portfolio-file", portfolio_file]
         _, notes_out, _ = await run_cli(rep_args, "Repair report (code-written levels, figure check, per-card cut)")
         notes = json_tail(notes_out) or {}
         if notes.get("dropped"):
@@ -363,12 +426,13 @@ else:
                        "--model-id", MODEL_LABEL], "Record verified signals into SQLite ledger")
     banner_args = ["--banner", "The critic review did not finish today: these are the analysts' cards, not reviewed."] \
         if critic_skipped else []
-    await run_cli(["render-html", "--report", report_path, "--candidates", candidates_path, *banner_args],
+    await run_cli(["render-html", "--report", report_path, "--candidates", candidates_path, *portfolio_html_args, *banner_args],
                   "Render graphic HTML web dashboard for daily report")
     await run_cli(["mark-closes-reported", "--candidates", candidates_path, "--date", run_date],
                   "Mark reported closes", check=False)
     await log_run("brief" if cards else "all_rejected", universe=universe_n, with_bars=with_bars_n,
-                  candidates=len(cands), cards=cards, calls=len(written) + 1 + (1 if open_picks else 0),
+                  candidates=len(cands), cards=cards,
+                  calls=len(written) + 1 + (1 if open_picks else 0) + (1 if has_portfolio else 0),
                   critic_skipped=critic_skipped, grade_failed=grade_failed)
     await run_cli(["notify", "--report", report_path, *dry_run_args], "Dispatch daily mobile digest")
     _, chk, _ = await run_cli(["selfcheck"], "Pipeline self-check", check=False)

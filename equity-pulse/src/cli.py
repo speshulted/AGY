@@ -770,12 +770,72 @@ def cmd_notify(args: argparse.Namespace) -> int:
 def cmd_render_html(args: argparse.Namespace) -> int:
     rep_path = Path(args.report)
     cand_path = Path(args.candidates) if args.candidates else None
+    port_path = Path(args.portfolio) if getattr(args, "portfolio", None) else None
     out_dir = Path(args.output_dir) if args.output_dir else rep_path.parent
     dated_html, index_html = write_report_dashboard(
         rep_path, cand_path, output_dir=out_dir,
         ctx=None if getattr(args, "no_status", False) else _page_ctx(rep_path.stem, list(getattr(args, "banner", []) or [])),
+        portfolio_path=port_path,
     )
     print(json.dumps({"html_path": str(dated_html), "index_html_path": str(index_html)}, indent=2))
+    return 0
+
+
+def cmd_analyze_portfolio(args: argparse.Namespace) -> int:
+    """Parse brokerage positions CSV, refresh live prices/options on core holdings, and write portfolio JSON."""
+    from src.portfolio import (
+        DEFAULT_CORE_MIN_USD,
+        build_portfolio_analysis,
+        default_positions_path,
+        render_deterministic_portfolio_markdown,
+    )
+
+    load_env()
+    as_of = _parse_date(args.date)
+    pos_path = Path(args.positions) if args.positions else default_positions_path(DATA_DIR)
+    if not pos_path.exists():
+        print(json.dumps({"ok": False, "error": f"Positions file not found: {pos_path}"}), file=sys.stderr)
+        return 1
+    cand_payload = None
+    if args.candidates and Path(args.candidates).exists():
+        cand_payload = json.loads(Path(args.candidates).read_text(encoding="utf-8"))
+    cache_records = None
+    if not args.no_cache:
+        try:
+            cache_records = MarketCacheStore().load_records(as_of.isoformat())
+        except Exception:
+            cache_records = None
+
+    analysis = build_portfolio_analysis(
+        pos_path,
+        as_of=as_of,
+        cfg=load_universe_config(),
+        core_min_usd=float(args.core_min if args.core_min is not None else DEFAULT_CORE_MIN_USD),
+        taxable=not bool(args.tax_advantaged),
+        refresh_market=not bool(args.no_refresh),
+        include_options=not bool(args.skip_options),
+        candidates_payload=cand_payload,
+        cache_records=cache_records,
+    )
+    out_path = Path(args.output) if args.output else (DATA_DIR / f"portfolio_{as_of.isoformat()}.json")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(analysis, indent=2, default=str), encoding="utf-8")
+    if args.write_markdown:
+        md_path = Path(args.write_markdown)
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(render_deterministic_portfolio_markdown(analysis), encoding="utf-8")
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "portfolio_json": str(out_path),
+                "summary": analysis["summary"],
+                "conflicting_pairs": len(analysis["risk_diagnostics"]["conflicting_pairs"]),
+                "screen_overlaps": analysis["risk_diagnostics"]["screen_overlaps"],
+            },
+            indent=2,
+        )
+    )
     return 0
 
 
@@ -829,6 +889,10 @@ def cmd_repair_report(args: argparse.Namespace) -> int:
         check = Path(args.open_picks_file).read_text(encoding="utf-8").strip()
         if check:
             text = insert_section(text, "## Open Picks Check", check)
+    if getattr(args, "portfolio_file", None) and Path(args.portfolio_file).exists() and "## Portfolio Action Plan" not in text:
+        port_md = Path(args.portfolio_file).read_text(encoding="utf-8").strip()
+        if port_md:
+            text = insert_section(text, "## Portfolio Action Plan", port_md)
     rep.write_text(text, encoding="utf-8")
     print(json.dumps(notes, indent=2, default=str))
     return 0
@@ -987,10 +1051,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_html = sub.add_parser("render-html", help="Render daily Markdown report into a graphic HTML web dashboard")
     p_html.add_argument("--report", required=True, help="Path to reports/YYYY-MM-DD.md")
     p_html.add_argument("--candidates", default=None, help="Optional path to data/candidates_YYYY-MM-DD.json")
+    p_html.add_argument("--portfolio", default=None, help="Optional path to data/portfolio_YYYY-MM-DD.json")
     p_html.add_argument("--output-dir", default=None, help="Output directory (default: same folder as report)")
     p_html.set_defaults(func=cmd_render_html)
     p_html.add_argument("--banner", action="append", default=[], help="Banner sentence shown at the top (repeatable)")
     p_html.add_argument("--no-status", action="store_true", help="Skip the self-check strip and status line")
+
+    p_port = sub.add_parser("analyze-portfolio", help="Analyze brokerage positions CSV with live market/options/tax diagnostics")
+    p_port.add_argument("--date", default=None, help="As-of date YYYY-MM-DD (default: today)")
+    p_port.add_argument("--positions", default=None, help="Path to brokerage positions CSV (default: data/positions.csv)")
+    p_port.add_argument("--candidates", default=None, help="Optional path to data/candidates_YYYY-MM-DD.json for screen overlaps")
+    p_port.add_argument("--core-min", type=float, default=1000.0, help="Minimum market value ($) for deep core review (default: 1000)")
+    p_port.add_argument("--tax-advantaged", action="store_true", help="Mark as IRA/401k (skip taxable tax-loss harvesting flags)")
+    p_port.add_argument("--no-refresh", action="store_true", help="Skip live yfinance price fetch (use CSV prices only)")
+    p_port.add_argument("--skip-options", action="store_true", help="Skip yfinance options chain/flow fetch on 100+ share lots")
+    p_port.add_argument("--no-cache", action="store_true", help="Do not read today's market_cache.db")
+    p_port.add_argument("--output", default=None, help="Output JSON path (default: data/portfolio_YYYY-MM-DD.json)")
+    p_port.add_argument("--write-markdown", default=None, help="Optional path to write deterministic fallback Markdown")
+    p_port.set_defaults(func=cmd_analyze_portfolio)
 
     p_enr = sub.add_parser("enrich", help="Add industry/small-cap fund comparison and peer valuation to candidates")
     p_enr.add_argument("--candidates", required=True, help="Path to data/candidates_YYYY-MM-DD.json")
@@ -1009,6 +1087,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--rejected", action="append", default=[],
                        help="Extra line for Rejected / Filtered Candidates (repeatable; skipped if its ticker is already in the report)")
     p_rep.add_argument("--open-picks-file", default=None, help="Markdown file with the open-picks news check")
+    p_rep.add_argument("--portfolio-file", default=None, help="Markdown file with the portfolio action plan")
     p_rep.set_defaults(func=cmd_repair_report)
 
     p_op = sub.add_parser("open-picks", help="List open recorded picks for the daily news check (JSON)")

@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>equity pulse</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --card: #162033;
+      --border: #24324a;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --long: #10b981;
+      --short: #f43f5e;
+      --warn: #f59e0b;
+      --accent: #38bdf8;
+      color-scheme: dark;
+    }
+    * { box-sizing: border-box; }
+    /* Solid dark fallback under the gradient: the Life OS Android WebView left the page white without it. */
+    html { background-color: var(--bg); }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background-color: var(--bg);
+      background-image: radial-gradient(circle at top right, #172554 0%, var(--bg) 42%);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap { max-width: 1220px; margin: 0 auto; padding: 28px 20px 64px; }
+    header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start;
+      gap: 16px; margin-bottom: 22px; border-bottom: 1px solid var(--border); padding-bottom: 18px;
+    }
+    h1 { margin: 0; font-size: 1.75rem; letter-spacing: -0.02em; }
+    .subtitle { color: var(--muted); font-size: 0.92rem; margin-top: 4px; }
+    .mood-pill {
+      padding: 6px 12px; border-radius: 999px; font-size: 0.78rem; font-weight: 700; letter-spacing: 0.04em;
+    }
+    .mood-choppy { background: rgba(245, 158, 11, 0.16); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.45); }
+    .mood-steady { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.45); }
+    .date-nav { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: nowrap; }
+    .date-step, .date-pick {
+      text-decoration: none; color: #e2e8f0; background: var(--panel); border: 1px solid var(--border);
+      padding: 6px 10px; border-radius: 8px; font-size: 0.85rem; white-space: nowrap;
+    }
+    .date-pick { min-width: 0; flex: 0 1 auto; font-family: inherit; }
+    .date-step.off { display: none; }
+    .date-step.latest { border-color: var(--accent); }
+
+    .kpi-row {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 14px; margin-bottom: 22px;
+    }
+    .kpi {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 16px;
+    }
+    .kpi-lbl { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.05em; }
+    .kpi-val { font-size: 1.65rem; font-weight: 800; margin-top: 4px; }
+    .kpi-long { color: var(--long); }
+    .kpi-short { color: var(--short); }
+    .kpi-accent { color: var(--accent); }
+
+    .panel {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 16px;
+      padding: 20px; margin-bottom: 22px;
+    }
+    .panel h2 { margin: 0 0 12px; font-size: 1.15rem; }
+    .split-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: 18px; }
+
+    .gauge-track {
+      height: 10px; border-radius: 999px; background: #1e293b; overflow: hidden; margin: 10px 0 14px;
+    }
+    .gauge-fill { height: 100%; background: linear-gradient(90deg, #38bdf8, #10b981); }
+
+    .filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
+    .filter-btn {
+      background: var(--panel); color: var(--text); border: 1px solid var(--border);
+      padding: 7px 14px; border-radius: 10px; cursor: pointer; font-weight: 600; font-size: 0.85rem;
+    }
+    .filter-btn.active { background: var(--accent); color: #0b1120; border-color: var(--accent); }
+
+    .section-title {
+      font-size: 1.25rem; margin: 26px 0 14px; display: flex; align-items: center; gap: 10px;
+    }
+    .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+    .dot-long { background: var(--long); }
+    .dot-short { background: var(--short); }
+
+    .cards-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(350px, 100%), 1fr)); gap: 18px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 18px;
+      display: flex; flex-direction: column; gap: 12px;
+    }
+    .card-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+    .ticker { margin: 6px 0 0; font-size: 1.45rem; letter-spacing: 0.02em; }
+    .tk-link { color: inherit; text-decoration: none; }
+    .tk-link:hover { text-decoration: underline; }
+    .chart-chip { display: inline-block; vertical-align: middle; font-size: 0.68rem; font-weight: 600; letter-spacing: 0; padding: 2px 8px; border: 1px solid var(--muted); border-radius: 999px; color: var(--muted); text-decoration: none; }
+    .chart-chip:hover { color: #f8fafc; border-color: #f8fafc; }
+    .co-name { font-size: 0.85rem; color: var(--muted); margin-top: 2px; }
+    .co-sector { font-size: 0.78rem; color: var(--muted); margin-top: 2px; }
+    .co-check { font-size: 0.78rem; color: #cbd5e1; margin-top: 4px; }
+    .badge {
+      display: inline-block; padding: 3px 9px; border-radius: 6px; font-size: 0.72rem; font-weight: 800; letter-spacing: 0.04em;
+    }
+    .badge-long { background: rgba(16, 185, 129, 0.18); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.45); }
+    .badge-short { background: rgba(244, 63, 94, 0.18); color: #fda4af; border: 1px solid rgba(244, 63, 94, 0.45); }
+    .bucket-pill { color: var(--muted); font-size: 0.78rem; margin-left: 6px; }
+    .rr-box { text-align: right; background: rgba(15, 23, 42, 0.7); padding: 8px 12px; border-radius: 10px; border: 1px solid var(--border); }
+    .rr-val { font-size: 1.15rem; font-weight: 800; color: var(--accent); }
+    .rr-lbl { font-size: 0.7rem; color: var(--muted); }
+
+    .plain-box {
+      background: rgba(56, 189, 248, 0.08); border-left: 3px solid var(--accent);
+      padding: 10px 12px; border-radius: 8px;
+    }
+    .plain-title { font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--accent); font-weight: 700; margin-bottom: 4px; }
+    .plain-box p { margin: 0; font-size: 0.9rem; color: #e2e8f0; }
+
+    .ladder-svg, .chart-svg { width: 100%; height: auto; display: block; }
+    .metrics-grid {
+      display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px;
+      background: rgba(15, 23, 42, 0.55); border-radius: 10px; padding: 10px 12px;
+    }
+    .m-lbl { display: block; font-size: 0.72rem; color: var(--muted); }
+    .drivers, .counter, .risk-flag { font-size: 0.85rem; color: #cbd5e1; }
+    .risk-flag {
+      background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35);
+      color: #fde68a; padding: 8px 10px; border-radius: 8px;
+    }
+    .options-box {
+      background: rgba(15, 23, 42, 0.65); border: 1px solid var(--border);
+      border-radius: 10px; padding: 9px 12px; font-size: 0.82rem; color: #cbd5e1;
+    }
+    .opt-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 4px; }
+    .opt-title { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); font-weight: 700; }
+    .opt-pill { padding: 2px 8px; border-radius: 999px; font-size: 0.7rem; font-weight: 700; }
+    .opt-bull { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; }
+    .opt-bear { background: rgba(244, 63, 94, 0.16); color: #fda4af; }
+    .opt-neut { background: rgba(148, 163, 184, 0.16); color: #cbd5e1; }
+    .opt-top { margin-top: 4px; color: var(--accent); font-size: 0.78rem; }
+    .playbook-box {
+      background: rgba(16, 185, 129, 0.06); border: 1px solid rgba(56, 189, 248, 0.35);
+      border-radius: 10px; padding: 10px 12px; font-size: 0.82rem; color: #e2e8f0;
+    }
+    .pb-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 6px; }
+    .pb-title { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); font-weight: 700; }
+    .pb-veh { font-size: 0.74rem; color: #fcd34d; font-weight: 600; }
+    .pb-strikes {
+      display: inline-block; background: rgba(56, 189, 248, 0.14); color: #7dd3fc;
+      padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 0.78rem; margin-bottom: 6px;
+    }
+    .pb-steps { margin: 4px 0 0; padding-left: 16px; display: flex; flex-direction: column; gap: 4px; color: #cbd5e1; }
+    .sec-links { display: flex; flex-wrap: wrap; gap: 8px; }
+    .sec-link {
+      color: var(--accent); font-size: 0.8rem; text-decoration: none;
+      border: 1px solid rgba(56, 189, 248, 0.35); padding: 3px 9px; border-radius: 6px;
+    }
+    .empty-card {
+      background: var(--panel); border: 1px dashed var(--border); border-radius: 14px;
+      padding: 18px; color: var(--muted); font-size: 0.9rem;
+    }
+
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+    th, td { padding: 9px 10px; border-bottom: 1px solid var(--border); text-align: left; }
+    th { color: var(--muted); font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.04em; }
+    .verdict { padding: 2px 8px; border-radius: 6px; font-weight: 700; font-size: 0.75rem; }
+    .verdict-ok { background: rgba(16, 185, 129, 0.18); color: #6ee7b7; }
+    .verdict-bad { background: rgba(244, 63, 94, 0.18); color: #fda4af; }
+    .verdict-wait { background: rgba(148, 163, 184, 0.18); color: #cbd5e1; }
+    .muted { color: var(--muted); margin: 0; font-size: 0.9rem; }
+    .rej-list { margin: 0; padding-left: 18px; color: var(--muted); font-size: 0.86rem; columns: 2; }
+    footer { margin-top: 34px; color: var(--muted); font-size: 0.8rem; text-align: center; }
+    .banner {
+      background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.5); color: #fde68a;
+      padding: 12px 14px; border-radius: 10px; margin-bottom: 16px; font-weight: 600;
+    }
+    .banner[hidden] { display: none; }
+    .checks { border-radius: 10px; padding: 8px 12px; margin-bottom: 16px; font-size: 0.85rem; }
+    .checks ul { margin: 4px 0 0; padding-left: 18px; }
+    .checks-ok { color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.35); }
+    .checks-bad { color: #fda4af; border: 1px solid rgba(244, 63, 94, 0.45); background: rgba(244, 63, 94, 0.08); }
+    .status-strip { margin-top: 26px; font-size: 0.82rem; color: #cbd5e1; border-top: 1px solid var(--border); padding-top: 12px; }
+    .summary p { margin: 0 0 8px; font-size: 0.92rem; color: #e2e8f0; }
+    .sc-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); gap: 16px; }
+    .sc-bucket h3 { margin: 0 0 6px; font-size: 1rem; color: var(--accent); }
+    .sc-line { font-size: 0.85rem; margin-bottom: 6px; color: #cbd5e1; }
+  </style>
+</head>
+<body>
+  <div class="wrap" data-run-date="2026-12-14">
+    <header>
+      <div>
+        <h1>Mon, Dec 14, 2026</h1>
+        <div class="subtitle">Equity Pulse brief · research only</div>
+        <nav class="date-nav" id="date-nav" aria-label="Other days"><a class="date-step " href="2026-12-11.html">&lsaquo; Older</a><select class="date-pick" aria-label="Pick a day" onchange="location.href=this.value + '.html'"><option value="2026-12-14" selected>2026-12-14</option><option value="2026-12-11">2026-12-11</option><option value="2026-12-10">2026-12-10</option><option value="2026-12-09">2026-12-09</option><option value="2026-12-08">2026-12-08</option><option value="2026-12-07">2026-12-07</option><option value="2026-12-04">2026-12-04</option><option value="2026-12-03">2026-12-03</option><option value="2026-12-02">2026-12-02</option><option value="2026-12-01">2026-12-01</option><option value="2026-11-30">2026-11-30</option><option value="2026-11-27">2026-11-27</option><option value="2026-11-25">2026-11-25</option><option value="2026-11-24">2026-11-24</option><option value="2026-11-23">2026-11-23</option><option value="2026-11-20">2026-11-20</option></select><span class="date-step off ">Newer &rsaquo;</span><span class="date-step latest off">Latest</span></nav>
+      </div>
+      <span class="mood-pill mood-choppy">Choppy market</span>
+    </header>
+
+    <div id="stale-banner" class="banner stale" hidden>Today's brief isn't out yet. This is the latest one.</div>
+    <div class="checks checks-bad"><strong>Checks:</strong><ul><li>The newest run is 2026-12-11, but a brief for 2026-12-14 should exist by now.</li><li>No run line for 2026-12-14.</li></ul></div>
+
+    <section class="panel summary"><h2>Summary</h2><p>The market mood is shaky. Small-company stocks trade below their 50-day average price, and the market&#x27;s fear gauge read 23.49. In a market like this, this review keeps only the strongest ideas. One idea passed: a short-term bet against GameStop, after the company filed papers that let it sell up to 600 million new shares. Every other idea was cut because its case was too weak for a shaky market, or because the analyst showed the screen&#x27;s signal was wrong.</p></section>
+    <section class="kpi-row">
+      <div class="kpi"><div class="kpi-lbl">Investing (Long)</div><div class="kpi-val kpi-long">0</div></div>
+      <div class="kpi"><div class="kpi-lbl">Short Setups</div><div class="kpi-val kpi-short">1</div></div>
+      <div class="kpi"><div class="kpi-lbl">Prior-Day Beat Rate vs IWM</div><div class="kpi-val kpi-accent">Pending</div></div>
+      <div class="kpi"><div class="kpi-lbl">Prior-Day Mean Excess</div><div class="kpi-val">—</div></div>
+      <div class="kpi"><div class="kpi-lbl">Prior-Day Hit Rate</div><div class="kpi-val">Pending</div></div>
+      <div class="kpi"><div class="kpi-lbl">Prior-Day Profit Factor</div><div class="kpi-val">—</div></div>
+      <div class="kpi"><div class="kpi-lbl">Stocks Studied in Depth</div><div class="kpi-val">200</div></div>
+    </section>
+
+    <div class="split-2">
+      <section class="panel">
+        <h2>Plain-English Market Mood</h2>
+        <p style="margin:0; color:#e2e8f0;">Small-cap stocks (IWM) are trading below their 50-day trend—choppy regime, be selective.</p>
+        <div style="margin-top:14px;">
+          <div class="kpi-lbl">Prior-Day Accuracy Summary</div>
+          <div class="gauge-track"><div class="gauge-fill" style="width:0.0%"></div></div>
+          <p class="muted">4 picks from 2026-12-11 still open; first grade once they close. Closed since then: AMRC (long, picked 2026-12-01) stopped out, lagged IWM (by 14.20% after costs); BHF (short, picked 2026-12-08) hit its target, fell more than the market (by 17.10% after costs).</p>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Candidate Score Comparison</h2>
+        <svg class="chart-svg" viewBox="0 0 420 60" role="img" aria-label="Candidate Score Comparison"><text x="6" y="29" fill="#cbd5e1" font-size="11" font-weight="600">GME (SHORT)</text><rect x="118" y="17" width="260" height="16" rx="4" fill="#1e293b"/><rect x="118" y="17" width="234.0" height="16" rx="4" fill="#f43f5e"/><text x="386" y="29" fill="#f8fafc" font-size="11" font-weight="600">90</text></svg>
+      </section>
+    </div>
+
+    <div class="filters" role="group" aria-label="Filter recommendations">
+      <button class="filter-btn active" onclick="filterCards('ALL', this)">All (1)</button>
+      <button class="filter-btn" onclick="filterCards('LONG', this)">Investing Long (0)</button>
+      <button class="filter-btn" onclick="filterCards('SHORT', this)">Shorts (1)</button>
+    </div>
+
+    <h2 class="section-title"><span class="dot dot-long"></span> Investing Recommendations (Long)</h2>
+    <section class="cards-grid" id="long-grid"><div class="empty-card">No setups: no Investing (Long) recommendation passed every threshold in this scan.</div></section>
+
+    <h2 class="section-title"><span class="dot dot-short"></span> Short Recommendations</h2>
+    <section class="cards-grid" id="short-grid">
+    <article class="card" data-side="SHORT" data-bucket="1">
+      <div class="card-top">
+        <div>
+          <span class="badge badge-short">SHORT</span>
+          <span class="bucket-pill">Bucket 1 · 1-5d</span>
+          <h3 class="ticker"><a class="tk-link" href="https://finance.yahoo.com/quote/GME" target="_blank" rel="noopener">GME</a> <a class="chart-chip" href="https://finance.yahoo.com/quote/GME" target="_blank" rel="noopener">Chart</a></h3>
+          <div class="co-name">GameStop Corp.</div><div class="co-sector">Consumer Cyclical · Specialty Retail</div><div class="co-check"><strong>Industry check</strong> &middot; 1 month: stock -18.6% vs Consumer Cyclical (XLY) -4.7% &middot; 3 months: stock -3.8% vs Consumer Cyclical (XLY) +2.4%</div>
+        </div>
+        <div class="rr-box">
+          <div class="rr-val">2.05x</div>
+          <div class="rr-lbl">Reward / Risk</div>
+        </div>
+      </div>
+
+      <div class="plain-box">
+        <div class="plain-title">Plain-English Takeaway</div>
+        <p>GameStop fell about 18% after it filed papers that let it sell up to 600 million new shares. That is more than the roughly 505 million shares that exist now. New shares shrink each owner&#x27;s slice and can weigh on the price while the company sells them. The company may use the money toward a bid for eBay that eBay&#x27;s board already turned down. The price broke below its recent floor on volume about four times its usual level, which points to more selling over the next few days. Two things could go wrong:</p>
+      </div>
+
+      <svg class="ladder-svg" viewBox="0 0 400 72" role="img" aria-label="Price Risk Reward Ladder"><line x1="24" y1="36" x2="376" y2="36" stroke="#334155" stroke-width="6" stroke-linecap="round"/><line x1="252.2" y1="36" x2="351.7" y2="36" stroke="#64748b" stroke-width="8" stroke-linecap="round"/><line x1="48.3" y1="36" x2="252.2" y2="36" stroke="#f43f5e" stroke-width="8" stroke-linecap="round"/><circle cx="351.7" cy="36" r="6" fill="#ef4444" stroke="#0f172a" stroke-width="2"/><circle cx="252.2" cy="36" r="6" fill="#f8fafc" stroke="#0f172a" stroke-width="2"/><circle cx="48.3" cy="36" r="6" fill="#10b981" stroke="#0f172a" stroke-width="2"/><text x="351.7" y="18" text-anchor="middle" fill="#fca5a5" font-size="10" font-weight="600">Stop $22.27</text><text x="252.2" y="62" text-anchor="middle" fill="#e2e8f0" font-size="10" font-weight="700">Ref $20.80</text><text x="48.3" y="18" text-anchor="middle" fill="#6ee7b7" font-size="10" font-weight="600">Target $17.79</text></svg>
+      <p class="muted levels-basis">Stop 7.1% away (1.25 x its average daily range) · Target 14.5% away (52-week low)</p>
+
+      <div class="metrics-grid">
+        <div><span class="m-lbl">Ref Price</span><strong>$20.80</strong></div>
+        <div><span class="m-lbl">Entry Zone</span><strong>$20.59–$21.01</strong></div>
+        <div><span class="m-lbl">Market Cap</span><strong>$10.50B</strong></div>
+        <div><span class="m-lbl">Volume vs usual</span><strong>4.08x</strong></div>
+      </div>
+
+      <div class="options-box"><div class="opt-head"><span class="opt-title">Options Flow &amp; Chain</span><span class="opt-pill opt-bull">BULLISH · Thin/Wide</span></div><div class="opt-meta">P/C Vol <strong>0.32</strong> · Calls <strong>75,615</strong> / Puts <strong>24,462</strong> · ATM IV <strong>N/A</strong> · Spread <strong>N/A</strong></div><div class="opt-top">Top unusual: CALL $6.0 (2027-01-15) · Vol 244 / OI 0 (244.0x)</div></div>
+      <div class="playbook-box"><div class="pb-head"><span class="pb-title">How to Lay This Put Trade (Educational Blueprint)</span><span class="pb-veh">Prefer stock shares; if using options, use a strict Limit Bear Put Spread</span></div><div class="pb-strikes">Buy $21 Put / Sell $18 Put · Exp 2026-12-24</div><ul class="pb-steps"><li>1. Choose Shares vs. Options: Caution: options on this stock are thinly traded (light trading volume or wide quotes). Buying or shorting stock shares gives cleaner pricing. If you still place an option trade, never use a Market Order.</li><li>2. Pick Side &amp; Expiration: Because this setup profits when the stock falls, use a Put (Bear Put Spread or Long Put). Pick expiration 2026-12-24 (10 days away).</li><li>3. Select Strikes: Single Put: Buy to Open the $21 Put (recent midpoint ~$0.95/share, or ~$95 per 1-contract lot). Or for lower cost and less time decay (Bear Put Spread): Buy to Open the $21 Put and Sell to Open the $18 Put in one combined spread order (estimated net cost ~$81 per spread to make up to ~$219).</li><li>4. Place a Limit Order: Enter only while the stock trades inside $20.59–$21.01. Set a Limit Order near the middle of the current bid and ask price (never a Market Order).</li><li>5. Exit Rules &amp; Sizing: Sell to Close to take profits near $17.79 (or at 50%–75% of max spread profit). Sell to Close to cut losses if the stock closes above $22.27. Size your trade so losing 100% of the option cost stays within your dollar risk limit.</li></ul></div>
+
+      <div class="drivers"><strong>Why it was picked:</strong> RVOL20=4.08x: volume was 4.08 times its 20-day average, a sign of heavy selling.<br>Breakdown below 20d/50d support: the price fell through its 20-day low of \$24.70 and its 50-day low of \$23.07, closing at \$20.80.<br>Close &lt; SMA50: the close of \$20.80 is below the 50-day average price of \$25.52.<br>An 8-K (8.01) the stock fell 17.9% on: the &quot;other events&quot; filing of 2026-12-10 was followed by a 17.9% drop.<br>The 424B5 sales document filed 2026-12-10 means a program to sell new shares is active.<br>Analysts cut this quarter&#x27;s per-share profit estimate from \$0.37 to \$0.33 over 30 days (−10.8%).</div>
+      <div class="drivers"><strong>Conviction:</strong> 4/5 — The filings (read through news summaries) confirm a large, uncapped share-sale program that can weigh on the price for days. Several risks remain: the price is already stretched far below its averages, options traders lean bullish, the stock has a history of sudden retail-driven rallies, and any eBay news can move it either way.</div><div class="drivers"><strong>Against its industry:</strong> Against its funds. Over 1 month the stock fell 18.6%, which is much worse than each fund. Over 3 months it fell 3.8% while the funds were flat to slightly up:</div><div class="risk-flag"><strong>Number check:</strong> The page could not match these figures to the screen&#x27;s data: $0.37, $0.33, $8, $17. Read them with care.</div><details class="drivers"><summary>The screen's exact figures</summary><ul><li>RVOL20=4.08x</li><li>Breakdown below 20d/50d support</li><li>Close &lt; SMA50</li><li>An 8-K (8.01) the stock fell 17.9% on</li></ul></details><div class="drivers"><strong>Sources:</strong> <a href="https://www.sec.gov/Archives/edgar/data/1326380/000119312526493260/d86160d8k.htm" target="_blank" rel="noopener">8-K filed 2026-12-10</a><br><a href="https://www.sec.gov/Archives/edgar/data/1326380/000119312526493254/d76227dexfilingfees.htm" target="_blank" rel="noopener">424B5 filing-fee exhibit filed 2026-12-10</a><br><a href="https://www.sec.gov/Archives/edgar/data/1326380/000132638026000074/gme-20261208.htm" target="_blank" rel="noopener">8-K third-quarter results filed 2026-12-08</a><br>News summaries via web search, dated 2026-12-10 to 2026-12-12: mlq.ai, stocktitan.net, TheStreet, kalkine.com.au, financefeeds.com, the GameStop press release of 2026-12-08, and a Motley Fool article.</div>
+      <div class="drivers"><strong>What the filings and news say:</strong><br>The share sale. Per the 8-K and 424B5 filed 2026-12-10 (as summarized by mlq.ai, stocktitan.net and TheStreet):<br>GameStop can sell up to 600,000,000 new shares in the open market through Jefferies LLC. Jefferies earns up to 1.5% of the sales price.<br>The money may help fund part of the cash price for the proposed eBay purchase.<br>GameStop already sold 140,000,000 shares for about \$3.5 billion under the same agreement.<br>The eBay bid. Per the same filing summary, eBay&#x27;s board rejected GameStop&#x27;s \$125-per-share offer on May 12. GameStop owns about 9.9% of eBay, and no binding deal exists.<br>Quarterly results. Per the 2026-12-08 results release:<br>Sales fell 9.1% to \$746.0 million.<br>Operating income was a record \$163.7 million.<br>Net income fell to \$33.3 million because of a \$430.5 million convertible-note exchange loss.<br>What I could not confirm. I confirmed these facts through news summaries that cite the filings. I could not open the filing text myself. I also could not confirm whether any new shares have been sold yet.</div>
+      <div class="risk-flag"><strong>Risk Flag:</strong> New shares can be sold at any time. The 424B5 sales document filed 2026-12-10 is active, and nothing caps how much the company can sell. This favors the short side, but the timing of sales is unknown.<br>Large cash cushion. Liquid assets are \$5.19 billion against a market value of \$10.5 billion. That limits how far the price may fall.<br>Choppy market. The small-company index is below its 50-day average, and the fear index reads 23.49.<br>Profit estimates are falling. Analysts cut estimates in the last 30 days.<br>Regulatory risk. Per a Motley Fool article, investments above 40% of total assets could draw Investment Company Act scrutiny.</div>
+      <div class="counter"><strong>Squeeze / Upside Hazard:</strong> Size of the tradable share pool. About 460.8 million shares are available to trade. That is a large pool, so a forced buy-back rush by short sellers is less likely, but this stock has a history of sudden rallies.<br>Short selling is rising. Short sales were 55.5% of the latest day&#x27;s volume, 54.4% over 5 days and 53.0% over 20 days. Many short sellers are already in, which adds fuel for a rally if they rush to buy back.<br>Call options outweigh puts. Open call contracts (520,224) are about three times open put contracts (171,016). The screen did not flag heavy call buying.<br>Upcoming events. The next earnings report is on 2027-03-23, 99 days away, so it falls outside this window. There is no fixed date for the binary risk: any eBay news, such as a new bid, an agreement or a withdrawal, could move the stock sharply either way.<br>Price levels to watch. The stock opened 2026-12-11 at \$21.67. A move back above that level, then above the screen&#x27;s stop at \$22.27, would show the drop is failing. The old floor at the 50-day low of \$23.07 sits above the stop. No chart level sits between the price and the \$17.79 target, which is the 52-week low.<br>Bounce risk. The price closed 4.2 average daily ranges below its 20-day average, a stretched level where sharp bounces often happen. Readers may want to wait for a weak bounce toward \$21.01 instead of selling into the low.</div>
+      <div class="sec-links"><a class="sec-link" href="https://www.sec.gov/Archives/edgar/data/1326380/000119312526493260/d86160d8k.htm" target="_blank" rel="noopener">SEC Filing 1</a> <a class="sec-link" href="https://www.sec.gov/Archives/edgar/data/1326380/000119312526493254/d76227dexfilingfees.htm" target="_blank" rel="noopener">SEC Filing 2</a> <a class="sec-link" href="https://www.sec.gov/Archives/edgar/data/1326380/000132638026000074/gme-20261208.htm" target="_blank" rel="noopener">SEC Filing 3</a></div>
+    </article>
+    </section>
+
+    <section class="panel" style="margin-top:26px;">
+      <h2>Scorecard: do the picks beat holding IWM, after costs?</h2>
+      <div class="sc-grid"><div class="sc-bucket"><h3>Bucket 1 · 1-5d</h3><div class="sc-line"><strong>All time</strong>: 22 closed, 45.5% BEAT, mean +1.21% vs IWM after costs</div><div class="sc-line"><strong>Current setup</strong> <span class="muted">(setup since 2026-12-11)</span>: too few to judge yet (0 of 20 picks, 0 of 10 days): no information either way, not a warning sign <span class="muted">(no closed picks yet; range: not yet)</span></div><div class="sc-line"><strong>Long</strong>: 19 closed, mean +0.07% · <strong>Short</strong>: 3 closed, mean +8.41% <span class="muted">(paper only: borrowing cost and availability are not modelled)</span></div><div class="sc-line"><strong>Shorts vs the market</strong>: too few to judge yet (3 of 20 picks, 3 of 10 days): no information either way, not a warning sign <span class="muted">(mean +7.20% beyond IWM&#x27;s move, after costs; range: not yet)</span></div><div class="sc-line"><strong>Filled inside the entry zone</strong> <span class="muted">(20 opened outside it; all picks are entered at the next open)</span>: too few to judge yet (2 of 20 picks, 2 of 10 days): no information either way, not a warning sign <span class="muted">(mean -2.15% (longs vs IWM, shorts vs the market); range: not yet)</span></div><div class="sc-line"><strong>Screen alone</strong>: too few to judge yet (0 of 20 picks, 0 of 10 days): no information either way, not a warning sign <span class="muted">(no closed picks yet; range: not yet)</span></div><div class="sc-line"><strong>Last 30 days (Ted's stats)</strong>: 22 of 28 closed · Win 45.5% · Avg R -0.09 · mean 5-day +1.71% · mean 20-day alpha vs IWM n/a <span class="muted">(raw moves from the ref price, before costs)</span></div></div><div class="sc-bucket"><h3>Bucket 2 · 2-8w</h3><div class="sc-line"><strong>All time</strong>: too few to judge yet (1 of 20 picks closed): no information either way, not a warning sign</div><div class="sc-line"><strong>Current setup</strong> <span class="muted">(new setup, no picks yet)</span>: too few to judge yet (0 of 20 picks, 0 of 10 days): no information either way, not a warning sign <span class="muted">(no closed picks yet; range: not yet)</span></div><div class="sc-line"><strong>Long</strong>: 1 closed, mean -14.38% · <strong>Short</strong>: 0 closed, mean n/a <span class="muted">(paper only: borrowing cost and availability are not modelled)</span></div><div class="sc-line"><strong>Shorts vs the market</strong>: too few to judge yet (0 of 20 picks, 0 of 10 days): no information either way, not a warning sign <span class="muted">(no closed picks yet; range: not yet)</span></div><div class="sc-line"><strong>Filled inside the entry zone</strong> <span class="muted">(1 opened outside it; all picks are entered at the next open)</span>: too few to judge yet (0 of 20 picks, 0 of 10 days): no information either way, not a warning sign <span class="muted">(no closed picks yet; range: not yet)</span></div><div class="sc-line"><strong>Screen alone</strong>: too few to judge yet (0 of 20 picks, 0 of 10 days): no information either way, not a warning sign <span class="muted">(no closed picks yet; range: not yet)</span></div><div class="sc-line"><strong>Last 30 days (Ted's stats)</strong>: 1 of 6 closed · Win 0.0% · Avg R -1.00 · mean 5-day +2.65% · mean 20-day alpha vs IWM n/a <span class="muted">(raw moves from the ref price, before costs)</span></div></div><div class="sc-bucket"><h3>Bucket 3 · 1-6m+</h3><div class="sc-line"><strong>All time</strong>: too few to judge yet (4 of 20 picks closed): no information either way, not a warning sign</div><div class="sc-line"><strong>Current setup</strong> <span class="muted">(setup since 2026-12-11)</span>: too few to judge yet (0 of 20 picks, 0 of 10 days): no information either way, not a warning sign <span class="muted">(no closed picks yet; range: not yet)</span></div><div class="sc-line"><strong>Long</strong>: 2 closed, mean -7.03% · <strong>Short</strong>: 2 closed, mean -9.76% <span class="muted">(paper only: borrowing cost and availability are not modelled)</span></div><div class="sc-line"><strong>Shorts vs the market</strong>: too few to judge yet (2 of 20 picks, 2 of 10 days): no information either way, not a warning sign <span class="muted">(mean -7.06% beyond IWM&#x27;s move, after costs; range: not yet)</span></div><div class="sc-line"><strong>Filled inside the entry zone</strong> <span class="muted">(4 opened outside it; all picks are entered at the next open)</span>: too few to judge yet (0 of 20 picks, 0 of 10 days): no information either way, not a warning sign <span class="muted">(no closed picks yet; range: not yet)</span></div><div class="sc-line"><strong>Screen alone</strong>: too few to judge yet (0 of 20 picks, 0 of 10 days): no information either way, not a warning sign <span class="muted">(no closed picks yet; range: not yet)</span></div><div class="sc-line"><strong>Last 30 days (Ted's stats)</strong>: 4 of 16 closed · Win 0.0% · Avg R -1.00 · mean 5-day -0.89% · mean 20-day alpha vs IWM n/a <span class="muted">(raw moves from the ref price, before costs)</span></div></div></div><div class="sc-grid"><div class="sc-bucket"><h3>By the analyst&#x27;s conviction (1 low, 5 high)</h3><div class="sc-line"><strong>not given</strong>: no clear difference from IWM <span class="muted">(mean -0.73% (longs vs IWM, shorts vs the market); range -3.16% to +1.71%. A reading, not proof: picks from the same week move together.)</span></div></div><div class="sc-bucket"><h3>By what triggered the pick</h3><div class="sc-line"><strong>not recorded</strong>: no clear difference from IWM <span class="muted">(mean -0.73% (longs vs IWM, shorts vs the market); range -3.16% to +1.71%. A reading, not proof: picks from the same week move together.)</span></div></div><div class="sc-bucket"><h3>By whether the critic reviewed the card</h3><div class="sc-line"><strong>reviewed by the critic</strong>: no clear difference from IWM <span class="muted">(mean -0.73% (longs vs IWM, shorts vs the market); range -3.16% to +1.71%. A reading, not proof: picks from the same week move together.)</span></div></div></div><p class="muted">Longs are judged against holding IWM and shorts on whether they fell more than IWM, both after costs. A pick with two triggers counts under both.</p>
+    </section>
+
+    <section class="panel">
+      <h2>Prior-Day Recommendation Accuracy Review</h2>
+      <div class="table-wrap"><table><thead><tr><th>Ticker</th><th>Side</th><th>Bucket</th><th>Ref Price</th><th>Latest Close</th><th>Return since ref</th><th>Verdict vs IWM</th><th>Status</th></tr></thead><tbody><tr><td><strong>LQDA</strong></td><td>LONG</td><td>B3</td><td>$63.78</td><td>Pending</td><td>Pending</td><td><span class="verdict verdict-wait">PENDING</span></td><td>OPEN</td></tr><tr><td><strong>LSCC</strong></td><td>LONG</td><td>B3</td><td>$136.75</td><td>Pending</td><td>Pending</td><td><span class="verdict verdict-wait">PENDING</span></td><td>OPEN</td></tr><tr><td><strong>ADBE</strong></td><td>SHORT</td><td>B1</td><td>$204.02</td><td>Pending</td><td>Pending</td><td><span class="verdict verdict-wait">PENDING</span></td><td>OPEN</td></tr><tr><td><strong>FTK</strong></td><td>SHORT</td><td>B3</td><td>$24.07</td><td>Pending</td><td>Pending</td><td><span class="verdict verdict-wait">PENDING</span></td><td>OPEN</td></tr></tbody></table></div>
+    </section>
+    <section class="panel"><h2>Since the last brief: what closed, and lessons</h2><ul class="rej-list"><li>AMRC (long, picked 2026-12-01): stopped out. It lagged holding IWM by 14.20% after costs (LAGGED).</li><li>BHF (short, picked 2026-12-08): hit its target. It fell more than the market by 17.10% after costs (FELL_MORE).</li><li>4 pick(s) from 2026-12-11 still open (LQDA, LSCC, ADBE, FTK).</li><li>Lessons (a reading from two closed picks, not proof):</li><li>The short that worked followed a sharp, news-driven breakdown and reached its target within three trading days. Fast breakdown shorts with a clear trigger fit the 1-5 day window well.</li><li>The multi-month long was stopped out in a falling small-company market. In a shaky market, long ideas need stronger proof before they go in the brief.</li></ul></section>
+    <section class="panel"><h2>Open picks: news check (flags only; grades are unchanged)</h2><ul class="rej-list"><li>FTK (short, picked 2026-12-11): no thesis-breaking news found.</li><li>ADBE (short, picked 2026-12-11): no thesis-breaking news found.</li><li>LSCC (long, picked 2026-12-11): no thesis-breaking news found.</li><li>LQDA (long, picked 2026-12-11): no thesis-breaking news found.</li><li>SNPS (long, picked 2026-12-10): no thesis-breaking news found.</li><li>VAC (long, picked 2026-12-10): no thesis-breaking news found.</li><li>GPOR (long, picked 2026-12-09): FLAG — UBS cut its rating from Buy to Neutral and lowered its price target from $210 to $192 (<a href="https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQHX09-SiCWFYzv-RBK15W575lzjbB7eFYGWsSI-XKqTyuALsedQwOpjlqLMtyBscuB2E1BF43txIajknhzL2_nKRQDhSXFmqUSEZeO2RIFwqvRUxBCdBCtZVk8KGj89fkfeFzi83iQwBRYDXEkoXxbxQ-s6yoHK_2vDQesz8nz0d4EdWcUg94FvzfCXHPC3hDvT0Bx_BlDOVVtQLgLSmA0=" target="_blank" rel="noopener">TipRanks, 2026-12-11</a>). UBS said lower natural gas prices in 2027 can reduce spare cash and slow share buybacks (the company buying back its own stock). Reports also put the stock at a new 52-week low near $145–$149. This may break the reason for the pick because a long bet on a gas producer needs gas prices and cash returns to hold up.</li><li>BKD (long, picked 2026-12-09): no thesis-breaking news found.</li><li>MANU (long, picked 2026-12-09): no thesis-breaking news found.</li><li>AMCR (long, picked 2026-12-08): no thesis-breaking news found.</li><li>ADEA (long, picked 2026-12-08): no thesis-breaking news found.</li><li>MGNI (long, picked 2026-12-08): no thesis-breaking news found.</li><li>AUR (short, picked 2026-12-04): no thesis-breaking news found.</li><li>AR (long, picked 2026-12-04): no thesis-breaking news found.</li><li>CWBC (long, picked 2026-12-04): no thesis-breaking news found.</li><li>ANIP (long, picked 2026-12-03): FLAG — Barclays cut its rating from Overweight to Equal-Weight and lowered its price target from $100 to $80 (<a href="https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQFlbidNIZACRU5I_ivKnYgx1DOuPwRG2MEIWfuUvNonWSl4PMgESjn0INlOrGUtaa4pZ5HPSV09Tkw5A7p-TG4_SYdv3wP-d1mYhh4YBY2H2dbVdldpQm64NTUy5AtngOqzNpV12sJxSfccEfPLcmmiEWFOdB44d4bJTQdC6_mruhI-ONRDoMUtqEa0UZ7CobZclbyTZaw4xjwTJBv51tOmLPNZwRgPvkiUVnWNDr7dcWrI43O9DayWHXy9n70PTdOdeqgIilvb-A==" target="_blank" rel="noopener">Investing.com, 2026-12-07</a>). Barclays doubts that sales of the main drug, Cortrophin Gel, will last, after several changes to its sales forecast in 2026. Barclays also expects the purchase of Egetis Therapeutics to reduce near-term operating profit. This may break the reason for the pick because a long bet needs the main product&#x27;s sales and profit to keep growing.</li><li>APC (long, picked 2026-12-02): no thesis-breaking news found.</li><li>GRDN (long, picked 2026-11-27): no thesis-breaking news found.</li><li>NJR (long, picked 2026-11-23): no thesis-breaking news found.</li><li>ABG (long, picked 2026-11-23): no thesis-breaking news found.</li><li>AN (long, picked 2026-11-23): no thesis-breaking news found.</li><li>HIMS (short, picked 2026-11-20): no thesis-breaking news found.</li><li>Checked 22 picks; flagged 2.</li></ul></section>
+    <section class="panel"><h2>Rejected / filtered candidates</h2><ul class="rej-list"><li>SHOP (long, Bucket 1): dropped by this review. Conviction 2/5 is below 4 in a choppy market. Much of the jump came from one-time index-fund buying that ended at the 2026-12-14 open.</li><li>AWR (long, Bucket 1): dropped by this review. Conviction 3/5 is below 4 in a choppy market. The analyst found no news behind the breakout, and the price is stretched with rising short selling.</li><li>SWIM (long, Bucket 1): dropped by this review. Conviction 3/5 is below 4 in a choppy market. The price is stretched, the 52-week high of \$9.52 sits just above it, and the filing was read only through summaries.</li><li>PFG (short, Bucket 1): dropped by this review. Conviction 3/5 is below 4 in a choppy market. The company&#x27;s 8-K says the cyber incident is not material, a reported pre-market bounce of about 3.3% may put the price above the entry zone, and the price is stretched far below its average.</li><li>WAL (short, Bucket 1): dropped by this review. Conviction 2/5 is below 4 in a choppy market. The only filing is a constructive \$400 million buyback that starts in the trade window, and no negative catalyst is confirmed.</li><li>AUGO (long, Bucket 2): dropped by the analyst. The \$3.5 million &quot;buy&quot; was a director-linked fund moving its holding from Brazilian certificates into common shares while it sold about \$22 million of stock. The only real buy (\$67,530) is too small to count as a cluster.</li><li>DPC (long, Bucket 2): dropped by this review. Conviction 2/5 is below 4 in a choppy market. The failed-delivery spike is a month old, and a lock-up release of about 112.9 million shares lands on 2026-12-22 (secondary sources).</li><li>FER (long, Bucket 2): dropped by this review. Conviction 2/5 is below 4 in a choppy market. The short-selling signal is weak for a large, heavily traded stock, and no company news explains the volume.</li><li>FLR (long, Bucket 2): dropped by this review. Conviction 3/5 is below 4 in a choppy market. The short-seller pressure is small, the failed-delivery data is a month old, and no near-term trigger is confirmed.</li><li>FRNM (long, Bucket 2): dropped by this review. Conviction 2/5 is below 4 in a choppy market. The major-holder lock-up ends about 2027-01-20, inside the window, per the S-1, and short selling is not rising.</li><li>KPLT (long, Bucket 2): dropped by this review. Conviction 2/5 is below 4 in a choppy market. About 74.0 million merger shares are registered for resale, debt is heavy, and the screen&#x27;s fundamental figures do not match the reported results.</li><li>RDN (long, Bucket 3): dropped by this review. Conviction 2/5 is below 4 in a choppy market. The filings show the revenue growth was bought (the Inigo purchase) and part of the cash came from a one-time wind-down.</li><li>KINS (long, Bucket 3): dropped by this review. Conviction 2/5 is below 4 in a choppy market. The price is below its 50-day average, estimates were cut, and part of the profit jump is a one-time reinsurance boost.</li><li>FSS (long, Bucket 3): dropped by this review. Conviction 3/5 is below 4 in a choppy market. Most growth came from purchases whose boost fades from the fourth quarter of 2026, and the screen understates debt.</li><li>ALEC (short, Bucket 3): dropped by the analyst. All three short alarms come from one-time deferred-revenue accounting or out-of-date cash figures. The Genentech upfront payment and the October share sale extend cash into the second half of 2029, per the company.</li><li>ARVN (short, Bucket 3): dropped by the analyst. The earnings-versus-cash gap comes from one-time Pfizer deferred revenue, and the low bankruptcy-risk score reflects past research losses. Debt is \$0.4 million and cash covers 14.1 quarters.</li><li>BBIO (short, Bucket 3): dropped by the analyst. The earnings-versus-cash alarm compares one quarter&#x27;s loss with a full year of cash burn. The bankruptcy-risk score reflects past research losses, not distress, and an FDA decision on 2027-02-04 adds upside risk.</li></ul></section>
+
+    <section class="panel" style="margin-top:26px;">
+      <h2>Filtered Tickers</h2>
+      <p class="muted">No tickers were filtered out by the liquidity rules in this snapshot.</p>
+    </section>
+
+    <div class="status-strip"><div>n/a stocks priced -&gt; n/a passed the screen -&gt; n/a written up · setup baafb018c965327a · antigravity-workflow</div><div class="muted">12-01: missed · 12-02: missed · 12-03: missed · 12-04: missed · 12-07: missed · 12-08: missed · 12-09: missed · 12-10: missed · 12-11: brief · 12-14: missed</div></div>
+
+    <footer>
+      Research only. Not advice; nothing here places a trade.
+    </footer>
+  </div>
+
+  <script>
+    function filterCards(side, btn) {
+      document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      document.querySelectorAll('.card').forEach(el => {
+        el.style.display = (side === 'ALL' || el.dataset.side === side) ? 'flex' : 'none';
+      });
+    }
+    
+    (function () {
+      var root = document.querySelector('[data-run-date]');
+      var banner = document.getElementById('stale-banner');
+      if (!root || !banner) return;
+      if (/\d{4}-\d{2}-\d{2}\.html$/.test(location.pathname)) return;  // a day picked on purpose is not late
+      var runDate = root.getAttribute('data-run-date');
+      var parts = {};
+      new Intl.DateTimeFormat('en-US', {timeZone: 'America/New_York', year: 'numeric', month: '2-digit',
+        day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'})
+        .formatToParts(new Date()).forEach(function (p) { parts[p.type] = p.value; });
+      var d = new Date(Date.UTC(+parts.year, +parts.month - 1, +parts.day));
+      var minutes = (+parts.hour) * 60 + (+parts.minute);
+      function pad(n) { return (n < 10 ? '0' : '') + n; }
+      function iso(x) { return x.getUTCFullYear() + '-' + pad(x.getUTCMonth() + 1) + '-' + pad(x.getUTCDate()); }
+      function prevWeekday(x) { do { x = new Date(x.getTime() - 86400000); } while (x.getUTCDay() === 0 || x.getUTCDay() === 6); return x; }
+      var dow = d.getUTCDay();
+      var expected;
+      if (dow >= 1 && dow <= 5) { expected = (minutes >= 510) ? d : prevWeekday(d); }
+      else { expected = d; while (expected.getUTCDay() === 0 || expected.getUTCDay() === 6) { expected = new Date(expected.getTime() - 86400000); } }
+      if (runDate < iso(expected)) { banner.hidden = false; }
+    })();
+
+  </script>
+  <script>
+    (function () {
+      var nav = document.getElementById('date-nav');
+      var root = document.querySelector('[data-run-date]');
+      if (!nav || !root || !window.fetch) return;
+      fetch('dates.html', {cache: 'no-store'})
+        .then(function (r) { return r.ok ? r.text() : ''; })
+        .then(function (t) {
+          var m = /<script id="ep-dates" type="application\/json">([^<]*)<\/script>/.exec(t);
+          if (m) apply(JSON.parse(m[1]));
+        })
+        .catch(function () {});  // no list (a local file, a failed fetch): the bar built with the page stays
+    function apply(ds) {
+      if (!ds || !ds.length) return;
+      var cur = root.getAttribute('data-run-date');
+      var i = ds.indexOf(cur);
+      if (i < 0) return;
+      var sel = nav.querySelector('select');
+      sel.innerHTML = '';
+      ds.forEach(function (d) {
+        var o = document.createElement('option'); o.value = d; o.textContent = d; o.selected = (d === cur); sel.appendChild(o);
+      });
+      var steps = nav.querySelectorAll('.date-step');
+      function set(el, d) {
+        if (!el) return;
+        if (d) { var a = document.createElement('a'); a.className = el.className.replace(' off', '');
+          a.href = d.indexOf('.html') > 0 ? d : d + '.html'; a.innerHTML = el.innerHTML; el.replaceWith(a); }
+      }
+      set(steps[0], i + 1 < ds.length ? ds[i + 1] : null);
+      set(steps[1], i > 0 ? ds[i - 1] : null);
+      set(steps[2], i > 0 ? 'index.html' : null);
+    }
+    })();
+</script>
+</body>
+</html>

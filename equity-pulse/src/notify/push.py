@@ -41,6 +41,12 @@ def format_mobile_digest(report_text: str, max_chars: int = 1800) -> str:
     else:
         parts.append("No setups passed all screening & risk-critic gates today.")
 
+    port_m = re.search(r"^##\s+Portfolio Action Plan\s*\n(.*?)(?=^##\s|\Z)", report_text, re.MULTILINE | re.DOTALL)
+    if port_m:
+        p_lines = [ln.strip() for ln in port_m.group(1).splitlines() if re.match(r"^(?:[-*]|\d+\.)\s+", ln.strip())]
+        if p_lines:
+            parts.append("**Portfolio Priority Actions:**\n" + "\n".join(p_lines[:3]))
+
     digest = "\n\n".join(parts)
     if len(digest) > max_chars:
         digest = digest[: max_chars - 3] + "..."
