@@ -1,0 +1,8 @@
+# Prevent accidental commits of local secrets and private keys
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+id_rsa*
+id_ed25519*

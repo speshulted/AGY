@@ -1,0 +1,13 @@
+# Require explicit review for AI agent configs, editor tasks, CI workflows, and dependencies.
+.github/ @speshulted
+.agents/ @speshulted
+.claude/ @speshulted
+.gemini/ @speshulted
+.cursor/ @speshulted
+.vscode/ @speshulted
+AGENTS.md @speshulted
+CLAUDE.md @speshulted
+GEMINI.md @speshulted
+requirements*.txt @speshulted
+pyproject.toml @speshulted
+/scripts/ @speshulted

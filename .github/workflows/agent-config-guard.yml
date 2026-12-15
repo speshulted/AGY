@@ -1,0 +1,21 @@
+name: Agent Config Security Guard
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  audit-agent-configs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Run AI-Hulud security audit
+        run: python3 scripts/audit_agent_security.py --show-info
