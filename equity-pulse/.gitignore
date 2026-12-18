@@ -20,3 +20,5 @@ data/sec_ticker_map.json
 data/sec_ftd/
 data/portfolio_*.json
 data/positions.csv
+data/assessment_*.json
+data/assessment_checkpoints.json

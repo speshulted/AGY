@@ -47,6 +47,12 @@ def format_mobile_digest(report_text: str, max_chars: int = 1800) -> str:
         if p_lines:
             parts.append("**Portfolio Priority Actions:**\n" + "\n".join(p_lines[:3]))
 
+    assess_m = re.search(r"^##\s+Performance Assessment\s*\n(.*?)(?=^##\s|\Z)", report_text, re.MULTILINE | re.DOTALL)
+    if assess_m:
+        a_lines = [ln.strip() for ln in assess_m.group(1).splitlines() if ln.strip().startswith("- ")]
+        if a_lines:
+            parts.append("**Milestone Assessment:**\n" + "\n".join(a_lines[:2]))
+
     digest = "\n\n".join(parts)
     if len(digest) > max_chars:
         digest = digest[: max_chars - 3] + "..."

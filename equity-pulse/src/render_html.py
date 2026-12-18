@@ -368,6 +368,13 @@ def _portfolio_panel_html(report_text: str, portfolio_payload: dict[str, Any] | 
         if conc:
             conc_txt = ", ".join(f"{c['symbol']} {c['weight_pct']:.1f}%" for c in conc)
             alerts.append(f"<strong>Concentration:</strong> {_esc(conc_txt)} (top 3 = {rd.get('top3_weight_pct', 0):.1f}% of account).")
+        opts = rd.get("active_options") or []
+        if opts:
+            opt_txt = "; ".join(
+                f"{o['symbol']} (qty {o['qty']:g}, val ${(o.get('market_value') or 0):,.2f}, P&L ${(o.get('gain_usd') or 0):+,.2f})"
+                for o in opts
+            )
+            alerts.append(f"<strong>Active Options ({len(opts)}):</strong> {_esc(opt_txt)}.")
         if tax.get("taxable"):
             alerts.append(
                 f"<strong>Taxable Account Window:</strong> Wait until after {_esc(tax.get('wash_sale_clear_date', ''))} "
@@ -433,9 +440,13 @@ def _portfolio_panel_html(report_text: str, portfolio_payload: dict[str, Any] | 
             s_rows = []
             for p in small:
                 tag = (
-                    "Bankrupt / Merger"
-                    if p.get("delisted_or_corp_action")
-                    else ("Leveraged Dust" if p.get("leveraged_or_decaying") else ("Tax-Loss Dust" if (p.get("live_gain_usd") or 0) < 0 else "Small Winner"))
+                    "Active Option"
+                    if p.get("is_option")
+                    else (
+                        "Bankrupt / Merger"
+                        if p.get("delisted_or_corp_action")
+                        else ("Leveraged Dust" if p.get("leveraged_or_decaying") else ("Tax-Loss Dust" if (p.get("live_gain_usd") or 0) < 0 else "Small Winner"))
+                    )
                 )
                 g_usd = p.get("live_gain_usd")
                 cb = p.get("cost_basis")
@@ -1014,6 +1025,7 @@ def render_report_html(
       {prev_table_html}
     </section>
     {_md_section_html(report_text, "Prior-Day Recommendation Accuracy Review", "Since the last brief: what closed, and lessons")}
+    {_md_section_html(report_text, "Performance Assessment", "Performance Assessment (Scheduled Milestone)")}
     {_md_section_html(report_text, "Open Picks Check", "Open picks: news check (flags only; grades are unchanged)")}
     {_md_section_html(report_text, "Rejected / Filtered Candidates", "Rejected / filtered candidates")}
 

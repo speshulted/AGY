@@ -781,6 +781,27 @@ def cmd_render_html(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_assess_performance(args: argparse.Namespace) -> int:
+    """Run since-inception performance assessment when a hard-coded checkpoint or 20/10 milestone is due."""
+    from src.assessment import run_assessment_checkpoint
+
+    as_of = _parse_date(args.date)
+    cfg = load_universe_config()
+    out = run_assessment_checkpoint(
+        as_of=as_of,
+        ledger=SignalLedger(),
+        cfg=cfg,
+        data_dir=DATA_DIR,
+        reports_dir=REPORTS_DIR,
+        if_due=bool(args.if_due) and not bool(args.force),
+        force=bool(args.force),
+        out_md=Path(args.out_md) if args.out_md else None,
+        out_json=Path(args.out_json) if args.out_json else None,
+    )
+    print(json.dumps(out, indent=2, default=str))
+    return 0
+
+
 def cmd_analyze_portfolio(args: argparse.Namespace) -> int:
     """Parse brokerage positions CSV, refresh live prices/options on core holdings, and write portfolio JSON."""
     from src.portfolio import (
@@ -893,6 +914,10 @@ def cmd_repair_report(args: argparse.Namespace) -> int:
         port_md = Path(args.portfolio_file).read_text(encoding="utf-8").strip()
         if port_md:
             text = insert_section(text, "## Portfolio Action Plan", port_md)
+    if getattr(args, "assessment_file", None) and Path(args.assessment_file).exists() and "## Performance Assessment" not in text:
+        assess_md = Path(args.assessment_file).read_text(encoding="utf-8").strip()
+        if assess_md:
+            text = insert_section(text, "## Performance Assessment", assess_md)
     rep.write_text(text, encoding="utf-8")
     print(json.dumps(notes, indent=2, default=str))
     return 0
@@ -1088,7 +1113,16 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Extra line for Rejected / Filtered Candidates (repeatable; skipped if its ticker is already in the report)")
     p_rep.add_argument("--open-picks-file", default=None, help="Markdown file with the open-picks news check")
     p_rep.add_argument("--portfolio-file", default=None, help="Markdown file with the portfolio action plan")
+    p_rep.add_argument("--assessment-file", default=None, help="Markdown file with the milestone performance assessment")
     p_rep.set_defaults(func=cmd_repair_report)
+
+    p_as = sub.add_parser("assess-performance", help="Run since-inception performance assessment on hard-coded checkpoints or 20/10 milestone")
+    p_as.add_argument("--date", default=None, help="As-of date YYYY-MM-DD (default: today)")
+    p_as.add_argument("--if-due", action="store_true", help="Run only if a hard-coded checkpoint date or 20/10 milestone is due")
+    p_as.add_argument("--force", action="store_true", help="Force an on-demand assessment run (does not mark future dates done)")
+    p_as.add_argument("--out-md", default=None, help="Optional path for embeddable Markdown section (no H1 header)")
+    p_as.add_argument("--out-json", default=None, help="Optional output JSON path")
+    p_as.set_defaults(func=cmd_assess_performance)
 
     p_op = sub.add_parser("open-picks", help="List open recorded picks for the daily news check (JSON)")
     p_op.add_argument("--date", default=None)

@@ -97,7 +97,8 @@ async def log_run(outcome: str, **kw) -> None:
                   f"Log run line ({outcome})", check=False)
 
 
-def plain_page(summary: str, payload=None, open_check: str | None = None, portfolio_md: str | None = None) -> str:
+def plain_page(summary: str, payload=None, open_check: str | None = None, portfolio_md: str | None = None,
+               assessment_md: str | None = None) -> str:
     """A brief with no cards (feed outage or empty screen) that still carries every mandatory section."""
     acc = (payload or {}).get("previous_day_accuracy") or {}
     prior = acc.get("plain_english_summary") or "No prior-day recommendations were recorded."
@@ -110,6 +111,8 @@ def plain_page(summary: str, payload=None, open_check: str | None = None, portfo
         parts.append("## Open Picks Check\n" + open_check.strip() + "\n")
     if portfolio_md:
         parts.append("## Portfolio Action Plan\n" + portfolio_md.strip() + "\n")
+    if assessment_md:
+        parts.append("## Performance Assessment\n" + assessment_md.strip() + "\n")
     parts += ["## Investing Recommendations (Long)\nNo Investing (Long) setups today.\n",
               "## Short Recommendations\nNo Short setups today.\n"]
     return "\n".join(parts)
@@ -120,6 +123,16 @@ phase("Stage 1: Quantitative Grade, Ingest & Screen")
 log(f"Running Stage 1 deterministic pipeline for {run_date} in {repo_root}")
 rc, _, _ = await run_cli(["grade-ledger", "--date", run_date], "Grade historical signal ledger", check=False)
 grade_failed = rc != 0
+
+assessment_file = work_dir / "performance_assessment.md"
+assessment_text = None
+rc_a, a_out, _ = await run_cli(
+    ["assess-performance", "--date", run_date, "--if-due", "--out-md", assessment_file],
+    "Check scheduled performance assessment milestones", check=False)
+a_res = json_tail(a_out) if rc_a == 0 else None
+if a_res and a_res.get("ran") and assessment_file.exists():
+    assessment_text = assessment_file.read_text(encoding="utf-8").strip()
+    log("Milestone performance assessment triggered:", [t.get("id") for t in (a_res.get("triggers") or [])])
 
 rc, ingest_out, ingest_err = await run_cli(["ingest", "--date", run_date, *smoke_args, *tickers_args],
                                            "Ingest market, SEC EDGAR, FINRA and macro data", check=False)
@@ -280,7 +293,7 @@ if not written:
     )
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(plain_page("No stocks passed today's screen, so there are no new research ideas today.",
-                                      payload, check_text, port_text), encoding="utf-8")
+                                      payload, check_text, port_text, assessment_text), encoding="utf-8")
     await run_cli(["validate-report", "--report", report_path, "--candidates", candidates_path], "Validate empty brief")
     await run_cli(["render-html", "--report", report_path, "--candidates", candidates_path, *portfolio_html_args],
                   "Render HTML dashboard")
@@ -349,6 +362,8 @@ else:
             rep_args += ["--open-picks-file", open_file]
         if port_text:
             rep_args += ["--portfolio-file", portfolio_file]
+        if assessment_text:
+            rep_args += ["--assessment-file", assessment_file]
         _, notes_out, _ = await run_cli(rep_args, "Repair report (code-written levels, figure check, per-card cut)")
         notes = json_tail(notes_out) or {}
         if notes.get("dropped"):
