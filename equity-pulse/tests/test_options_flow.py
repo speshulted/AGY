@@ -189,16 +189,83 @@ def test_build_options_playbook_selects_real_listed_strikes_for_calls_and_puts()
     assert long_pb["expiry"] == "2026-12-18"
     assert long_pb["long_strike"] == 100.0
     assert long_pb["short_strike"] == 110.0
+    assert long_pb["est_spread_debit_per_share"] == 2.8
     assert long_pb["est_spread_debit_usd"] == 280.0
     assert long_pb["est_spread_max_profit_usd"] == 720.0
+    assert long_pb["schwab_strategy"] == "Vertical Call Spread"
+    assert long_pb["schwab_entry_order_type"] == "Net Debit"
+    assert long_pb["schwab_exit_order_type"] == "Net Credit"
     assert len(long_pb["steps"]) == 5
+    assert 'Strategy "Vertical" (Vertical Call Spread' in long_pb["steps"][2]
+    assert 'Order Type to "Net Debit"' in long_pb["steps"][3]
+    assert 'Order Type "Net Credit"' in long_pb["steps"][4]
 
     short_pb = build_options_playbook("SHORT", "1-5d", 100.0, 99.0, 101.0, 105.0, 89.0, summary)
     assert short_pb["available"] is True
     assert short_pb["option_type"] == "PUT"
     assert short_pb["long_strike"] == 100.0
     assert short_pb["short_strike"] == 90.0
+    assert short_pb["est_spread_debit_per_share"] == 2.8
     assert short_pb["est_spread_debit_usd"] == 280.0
     assert short_pb["est_spread_max_profit_usd"] == 720.0
+    assert short_pb["schwab_strategy"] == "Vertical Put Spread"
+    assert short_pb["schwab_entry_order_type"] == "Net Debit"
+    assert short_pb["schwab_exit_order_type"] == "Net Credit"
     assert any("Bear Put Spread" in s for s in short_pb["steps"])
+    assert 'Strategy "Vertical" (Vertical Put Spread' in short_pb["steps"][2]
+    assert "Sell to Close the $100 Put and Buy to Close the $90 Put" in short_pb["steps"][4]
+
+    short_md = (
+        "# Equity Pulse Daily Research Brief — 2026-12-01\n\n"
+        "### [SHORT] SHRT — Bucket 1 (1-5d)\n"
+        "- **Plain-English Takeaway**: Test.\n"
+        "- **Ref Price**: $100.00 | **RVOL**: 2.50x\n"
+        "- **Entry Zone**: $99.00 - $101.00 | **Stop Price**: $105.00 | **Target Price**: $89.00\n"
+        "- **Squeeze / Upside Hazard**: Squeeze risk.\n"
+    )
+    short_payload = {
+        "run_date": "2026-12-01",
+        "buckets": {
+            "bucket_1": [
+                {
+                    "ticker": "SHRT",
+                    "direction": "SHORT",
+                    "bucket": 1,
+                    "ref_price": 100.0,
+                    "entry_low": 99.0,
+                    "entry_high": 101.0,
+                    "stop_price": 105.0,
+                    "target_price": 89.0,
+                    "reward_risk_ratio": 2.2,
+                    "options_flow": summary,
+                    "options_playbook": short_pb,
+                }
+            ],
+            "bucket_2": [],
+            "bucket_3": [],
+        },
+    }
+    short_html = render_report_html(short_md, short_payload)
+    assert "Schwab: Vertical Put Spread (1-Order Net Debit)" in short_html
+
+
+def test_build_options_playbook_single_leg_only_omits_vertical_spread() -> None:
+    as_of = dt.date(2026, 12, 1)
+    calls_df, puts_df = _make_chain(
+        calls=[
+            {"strike": 20.0, "lastPrice": 0.25, "bid": 0.20, "ask": 0.30, "volume": 10, "openInterest": 15, "impliedVolatility": 0.35},
+        ],
+        puts=[],
+    )
+    summary = summarize_options_chains(19.82, as_of, [("2026-12-18", calls_df, puts_df)]).to_dict()
+    pb = build_options_playbook("LONG", "1-5d", 19.82, 19.62, 20.02, 18.66, 22.48, summary)
+    assert pb["available"] is True
+    assert pb["long_strike"] == 20.0
+    assert pb["short_strike"] is None
+    assert pb["schwab_strategy"] == "Single Call"
+    assert pb["schwab_entry_order_type"] == "Limit"
+    assert pb["schwab_exit_order_type"] == "Limit"
+    assert all("Net Debit" not in s for s in pb["steps"])
+    assert all("Net Credit" not in s for s in pb["steps"])
+
 

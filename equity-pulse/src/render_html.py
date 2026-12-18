@@ -548,6 +548,10 @@ def _render_card_html(c: dict[str, Any]) -> str:
                 k_str += f" / Sell ${pb['short_strike']:g} {opt_word}"
             if pb.get("expiry"):
                 k_str += f" · Exp {pb['expiry']}"
+            if pb.get("short_strike") is not None:
+                schwab_strat = pb.get("schwab_strategy") or f"Vertical {opt_word} Spread"
+                entry_type = pb.get("schwab_entry_order_type") or "Net Debit"
+                k_str += f" · Schwab: {schwab_strat} (1-Order {entry_type})"
             strikes_badge = f'<div class="pb-strikes">{_esc(k_str)}</div>'
         playbook_html = (
             f'<div class="playbook-box">'

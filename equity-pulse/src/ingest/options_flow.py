@@ -336,6 +336,7 @@ def build_options_playbook(
     opt_type = "CALL" if side == "LONG" else "PUT"
     opt_word = "Call" if side == "LONG" else "Put"
     spread_name = "Bull Call Spread" if side == "LONG" else "Bear Put Spread"
+    schwab_spread = "Vertical Call Spread" if side == "LONG" else "Vertical Put Spread"
     move_word = "rises" if side == "LONG" else "falls"
     stop_dir = "below" if side == "LONG" else "above"
     opt = options_flow or {}
@@ -406,6 +407,7 @@ def build_options_playbook(
 
     spread_width = round(abs(short_strike - long_strike), 2) if (long_strike is not None and short_strike is not None) else None
     est_single_cost_usd = round(float(long_mid) * 100.0, 2) if (long_mid is not None and long_mid > 0) else None
+    est_spread_debit_per_share: float | None = None
     est_spread_debit_usd: float | None = None
     est_spread_max_profit_usd: float | None = None
     if (
@@ -416,6 +418,7 @@ def build_options_playbook(
         and (long_mid - short_mid) < spread_width
     ):
         net_debit = float(long_mid) - float(short_mid)
+        est_spread_debit_per_share = round(net_debit, 2)
         est_spread_debit_usd = round(net_debit * 100.0, 2)
         est_spread_max_profit_usd = round((spread_width - net_debit) * 100.0, 2)
 
@@ -463,17 +466,22 @@ def build_options_playbook(
     else:
         horizon_exp_note = "Pick an expiration at least 3–6 weeks out (or 3–6+ months for multi-month holds)."
 
+    has_spread = (short_strike is not None) or (long_strike is None)
+    exp_label = chosen_exp or "the same expiration"
+    net_debit_txt = f" (est. ~${est_spread_debit_per_share:.2f} Net Debit)" if est_spread_debit_per_share is not None else ""
+
     if long_strike is not None and short_strike is not None:
         single_cost_txt = f" (recent midpoint ~${long_mid:.2f}/share, or ~${est_single_cost_usd:,.0f} per 1-contract lot)" if est_single_cost_usd else ""
         spread_cost_txt = (
-            f" (estimated net cost ~${est_spread_debit_usd:,.0f} per spread to make up to ~${est_spread_max_profit_usd:,.0f})"
-            if (est_spread_debit_usd is not None and est_spread_max_profit_usd is not None)
+            f" (estimated net cost ~${est_spread_debit_per_share:.2f}/share, or ~${est_spread_debit_usd:,.0f} per spread, to make up to ~${est_spread_max_profit_usd:,.0f})"
+            if (est_spread_debit_per_share is not None and est_spread_debit_usd is not None and est_spread_max_profit_usd is not None)
             else ""
         )
         strike_step = (
             f"Single {opt_word}: Buy to Open the ${long_strike:g} {opt_word}{single_cost_txt}. "
-            f"Or for lower cost and less time decay ({spread_name}): Buy to Open the ${long_strike:g} {opt_word} "
-            f"and Sell to Open the ${short_strike:g} {opt_word} in one combined spread order{spread_cost_txt}."
+            f"Or for lower cost and less time decay ({spread_name} — 1 combined order in Schwab): open Trade -> Options, "
+            f'choose Strategy "Vertical" ({schwab_spread}; requires Options Level 2), set both legs to {exp_label}, '
+            f"Buy to Open the ${long_strike:g} {opt_word}, and Sell to Open the ${short_strike:g} {opt_word}{spread_cost_txt}."
         )
     elif long_strike is not None:
         single_cost_txt = f" (recent midpoint ~${long_mid:.2f}/share, or ~${est_single_cost_usd:,.0f} per contract)" if est_single_cost_usd else ""
@@ -481,15 +489,45 @@ def build_options_playbook(
     else:
         strike_step = (
             f"Buy to Open the {opt_word} strike closest to ${ref_price:.2f}. "
-            f"To lower cost as a {spread_name}, also Sell to Open the {opt_word} strike closest to ${target_price:.2f} in one combined order."
+            f"To lower cost as a {spread_name} in 1 combined Schwab order, open Trade -> Options, choose Strategy "
+            f'"Vertical" ({schwab_spread}; requires Options Level 2), and pair it with Sell to Open the {opt_word} '
+            f"strike closest to ${target_price:.2f} using the same expiration."
+        )
+
+    if has_spread:
+        order_step = (
+            f"4. Place a Limit Order: Enter only while the stock trades inside ${entry_low:.2f}–${entry_high:.2f}. "
+            f"For a single {opt_word}, set a Limit Order near the live bid/ask midpoint; for a Schwab Vertical spread, "
+            f'set Order Type to "Net Debit" (Limit) near the live spread midpoint{net_debit_txt} (never a Market Order).'
+        )
+        if long_strike is not None and short_strike is not None:
+            close_legs_txt = f"Sell to Close the ${long_strike:g} {opt_word} and Buy to Close the ${short_strike:g} {opt_word}"
+        else:
+            close_legs_txt = f"Sell to Close the long {opt_word} and Buy to Close the short {opt_word}"
+        exit_step = (
+            f"5. Exit Rules & Sizing: For a single {opt_word}, Sell to Close near ${target_price:.2f} or if the stock closes {stop_dir} ${stop_price:.2f}. "
+            f'For a Schwab Vertical spread, close both legs in 1 combined order (Strategy "Vertical": {close_legs_txt}) '
+            f'using Order Type "Net Credit" (Limit) to take profits near ${target_price:.2f} (or at 50%–75% of max spread profit), '
+            f"or to cut losses if the stock closes {stop_dir} ${stop_price:.2f}. "
+            "Size your trade so losing 100% of the option cost stays within your dollar risk limit."
+        )
+    else:
+        order_step = (
+            f"4. Place a Limit Order: Enter only while the stock trades inside ${entry_low:.2f}–${entry_high:.2f}. "
+            "Set a Limit Order near the middle of the current bid and ask price (never a Market Order)."
+        )
+        exit_step = (
+            f"5. Exit Rules & Sizing: Sell to Close to take profits near ${target_price:.2f}. "
+            f"Sell to Close to cut losses if the stock closes {stop_dir} ${stop_price:.2f}. "
+            "Size your trade so losing 100% of the option cost stays within your dollar risk limit."
         )
 
     steps = [
         f"1. Choose Shares vs. Options: {liquidity_note}",
         f"2. Pick Side & Expiration: Because this setup profits when the stock {move_word}, use a {opt_word} ({spread_name} or Long {opt_word}). {horizon_exp_note}",
         f"3. Select Strikes: {strike_step}",
-        f"4. Place a Limit Order: Enter only while the stock trades inside ${entry_low:.2f}–${entry_high:.2f}. Set a Limit Order near the middle of the current bid and ask price (never a Market Order).",
-        f"5. Exit Rules & Sizing: Sell to Close to take profits near ${target_price:.2f} (or at 50%–75% of max spread profit). Sell to Close to cut losses if the stock closes {stop_dir} ${stop_price:.2f}. Size your trade so losing 100% of the option cost stays within your dollar risk limit.",
+        order_step,
+        exit_step,
     ]
 
     return {
@@ -503,8 +541,12 @@ def build_options_playbook(
         "long_mid": long_mid,
         "short_mid": short_mid,
         "est_single_cost_usd": est_single_cost_usd,
+        "est_spread_debit_per_share": est_spread_debit_per_share,
         "est_spread_debit_usd": est_spread_debit_usd,
         "est_spread_max_profit_usd": est_spread_max_profit_usd,
+        "schwab_strategy": schwab_spread if has_spread else f"Single {opt_word}",
+        "schwab_entry_order_type": "Net Debit" if has_spread else "Limit",
+        "schwab_exit_order_type": "Net Credit" if has_spread else "Limit",
         "steps": steps,
     }
 

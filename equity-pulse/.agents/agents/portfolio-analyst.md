@@ -30,8 +30,16 @@ You are a research-only portfolio analyst. Below this prompt you receive `portfo
    - Give each position ONE clear action tag: `UNWIND HEDGE`, `EXIT / CUT`, `TAX-LOSS HARVEST`, `TRIM / LOCK PROFIT`, `HOLD / COVERED CALLS`, or `HOLD / WATCH`.
    - Cite exact Market Value, % of Account, Live Price vs Average Cost, Unrealized P&L ($ and %), Trend, and exact Support/Resistance levels from the JSON.
    - Give one concrete next step (stop level, trim zone, covered-call contract count from `optionable_lot_contracts`, or tax-swap idea that avoids a wash sale).
-3. **Small Lots, Decaying Dust & Delisted Cleanup Summary**:
-   - Summarize the four cleanup groups (`bankrupt_or_corp_action`, `leveraged_or_decaying_dust`, `tax_loss_cleanup`, `small_winners_or_keepers`) with counts, total market value, total cost basis/loss, and a clear batch cleanup plan (call broker on bankrupt CUSIPs, clear decaying dust, harvest small losers, and simplify 1-share clutter).
+3. **Options Income & Timing Plan (Covered Calls / Collars on Existing Stock)**:
+   - Use ONLY the verified `risk_diagnostics.options_opportunities` and per-position `options_timing` objects in the JSON (never invent strikes, expirations, bids/asks, or yields).
+   - For each optionable core holding (`100+` shares), clearly state WHEN it is most advantageous to set an option:
+     - **Ready Now (`ADVANTAGEOUS_NOW`)**: Stock sits in the upper half of its 20-day range / near resistance with liquid monthly calls (`20`–`55` days out) and attractive annualized yield; cite exact uncovered contract count, listed expiration, strike, bid/ask midpoint, spread %, annualized yield, whether the strike is above average cost, and whether expiration avoids earnings.
+     - **Wait for Bounce (`WAIT_FOR_BOUNCE`)**: Liquid options exist, but writing near a 20-day low sells cheap premium and caps recovery; state the exact verified `trigger_zone` (e.g., 20-day exponential average up to resistance) to wait for before writing, plus the target contract to watch.
+     - **Hold Off — Tax Harvest First (`HOLD_OFF_TAX_HARVEST`)**: Do not lock shares slated for year-end tax-loss harvesting before December 31; state the exact fallback option setup (`if_holding_instead`) if the user chooses to keep the shares into next year instead.
+     - **Skip / Low Yield (`WAIT_LOW_YIELD` or `SKIP_ILLIQUID`)**: Group illiquid or low-yield tickers (`VO`, `DLTR`, `VPG`, `GRDN`, `ET`, etc.) concisely with exact spread % or dollar premium so the user avoids bad fills.
+   - Always include strict limit-order entry rules, a warning to verify live market-hours quotes if `crossed_quote` is true, and a reminder never to sell shares below `100 × open short calls`. When recommending a multi-leg adjustment (such as rolling an open short call or setting a protective collar), instruct using Charles Schwab's single-order multi-leg flow (`Trade -> Options -> Strategy: "Roll"` or `"Collar"` with a `Net Credit` or `Net Debit` Limit order, never a Market Order).
+4. **Small Lots, Decaying Dust & Delisted Cleanup Summary**:
+   - Summarize the cleanup groups (`active_options`, `bankrupt_or_corp_action`, `leveraged_or_decaying_dust`, `tax_loss_cleanup`, `small_winners_or_keepers`) with counts, total market value, total cost basis/loss, and a clear batch cleanup plan (manage open options, call broker on bankrupt CUSIPs, clear decaying dust, harvest small losers, and simplify 1-share clutter).
 
 ## Exact Output Format
 Return ONLY the Markdown body for `## Portfolio Action Plan` (do NOT include the `## Portfolio Action Plan` heading itself, and do NOT use `#`, `##`, or `###` headers anywhere inside):
@@ -45,6 +53,10 @@ Return ONLY the Markdown body for `## Portfolio Action Plan` (do NOT include the
 **Core Holdings Action Plan ($1,000+)**
 - **TICKER — ACTION TAG**: Value $X (Y% acct) | Price $P vs Avg Cost $C | P&L +/-$G (+/-R%) | Trend & Levels: <trend>, support $S, resistance $R. **Plan**: <1-2 clear sentences with concrete action, news citation if checked, covered-call or tax/wash-sale note.>
 (one bullet for EVERY ticker in `core_positions`)
+
+**Options Income & Timing Plan (Covered Calls / Collars)**
+- **TICKER — TIMING STATUS (`READY NOW` / `WAIT FOR BOUNCE` / `HOLD OFF — TAX HARVEST` / `WAIT — LOW YIELD`)**: <uncovered lots, exact verified trigger zone/timing reason, exact listed contract (expiration, strike, mid, spread %, annualized yield, pre/post earnings), and limit-order / assignment rule.>
+- **Skip — Illiquid Chains**: <grouped list of optionable holdings with `SKIP_ILLIQUID`, citing exact spread % or no-bid status.>
 
 **Small Lots, Decaying Dust & Delisted Cleanup**
 - **Bankrupt / Corporate Action (<N> lots, $X cost basis)**: <symbols and concrete broker/tax-advisor step.>

@@ -162,3 +162,94 @@ def test_cli_analyze_portfolio_and_render_html(tmp_path: Path, capsys) -> None:
     rep.write_text("# Brief\n\n## Portfolio Action Plan\n" + out_md.read_text(encoding="utf-8"), encoding="utf-8")
     dated_html, _ = write_report_dashboard(rep, None, output_dir=tmp_path, portfolio_path=out_json)
     assert "Portfolio Action Plan" in dated_html.read_text(encoding="utf-8")
+
+
+def test_parse_active_option_and_split_lot_etf(tmp_path: Path) -> None:
+    csv_text = '''"Positions for account Stonks ...351 as of 05:57 PM ET, 2026/12/17"
+
+"Symbol","Description","Qty (Quantity)","Price","Price Chng $ (Price Change $)","Price Chng % (Price Change %)","Mkt Val (Market Value)","Day Chng $ (Day Change $)","Day Chng % (Day Change %)","Cost Basis","Gain % (Gain/Loss %)","Gain $ (Gain/Loss $)","Ratings","Reinvest?","Reinvest Capital Gains?","% of Acct (% of Account)","Asset Type",
+"GOOG","ALPHABET INC CLASS C","497.2","274.00","12.04","4.6%","$136,232.80","$5,986.29","4.6%","$143,778.18","-5.25%","-$7,545.38","C","No","N/A","36.89%","Equity",
+"SPXL","DIREXION DAILY S&P500 BULL 3X SHARES","0.0494","209.62","17.01","8.83%","$10.36","$0.84","8.83%","N/A","16.24%","$31.16","--","Yes","N/A","N/A","ETFs & Closed End Funds",
+"SPXL","DIREXION DAILY S&P500 BULL 3X SHARES","1.0147","209.62","17.01","8.83%","$212.70","$17.26","8.83%","N/A","16.24%","$31.16","--","No","N/A","N/A","ETFs & Closed End Funds",
+"GOOG 01/15/2027 290.00 C","CALL ALPHABET INC $290 EXP 01/15/27","-1","5.325","2.615","96.49%","-$532.50","-$261.50","-96.49%","-$277.33","-92.01%","-$255.17","-","N/A","N/A","-","Option",
+"Cash & Cash Investments","--","--","--","--","--","$71,279.44","$6.59","0.01%","--","--","--","--","--","--","19.3%","Cash and Money Market",
+'''
+    p = tmp_path / "positions.csv"
+    p.write_text(csv_text, encoding="utf-8")
+    out = build_portfolio_analysis(p, as_of=dt.date(2026, 12, 17), refresh_market=False, include_options=False)
+    goog = next(x for x in out["core_positions"] if x["symbol"] == "GOOG")
+    assert goog["optionable_lot_contracts"] == 4
+    assert goog["covered_call_contracts_open"] == 1
+    assert goog["uncovered_lot_contracts"] == 3
+    assert len(out["risk_diagnostics"]["active_options"]) == 1
+    assert out["summary"]["delisted_count"] == 0
+    assert len(out["small_cleanup_groups"]["bankrupt_or_corp_action"]) == 0
+    assert len(out["small_cleanup_groups"]["active_options"]) == 1
+    spxl_lots = [x for x in out["small_positions"] if x["symbol"] == "SPXL"]
+    assert len(spxl_lots) == 1
+    assert spxl_lots[0]["qty"] == pytest.approx(1.0641)
+    assert spxl_lots[0]["live_market_value"] == pytest.approx(223.06)
+    assert spxl_lots[0]["live_gain_usd"] == pytest.approx(31.16)
+    html = render_report_html("# Brief\n\n## Portfolio Action Plan\n- Plan", {"run_date": "2026-12-17", "buckets": {}}, portfolio_payload=out)
+    assert "Active Options (1)" in html
+    assert "Active Option" in html
+
+
+def test_evaluate_covered_call_timing_states() -> None:
+    from src.portfolio import evaluate_covered_call_timing
+
+    quotes_good = [
+        {"strike": 290.0, "bid": 5.10, "ask": 5.55, "last": 5.35, "open_interest": 8767, "volume": 1609, "iv": 0.354},
+        {"strike": 300.0, "bid": 2.80, "ask": 2.85, "last": 2.98, "open_interest": 20517, "volume": 4363, "iv": 0.337},
+    ]
+    # 1. WAIT_FOR_BOUNCE: lower half of 20d range & below EMA20
+    pos_goog = {
+        "symbol": "GOOG", "live_price": 275.29, "avg_cost": 289.18, "uncovered_lot_contracts": 3,
+        "covered_call_contracts_open": 1, "preliminary_action": "MANAGE_CONCENTRATION_OR_HEDGE",
+        "live_gain_usd": -6903.99,
+        "technicals": {"ema20": 276.18, "high_20d": 298.15, "low_20d": 255.82, "resistance_level": 295.77,
+                       "resistance_label": "50-day avg", "days_to_earnings": 48},
+    }
+    res_goog = evaluate_covered_call_timing(pos_goog, quotes_good, "2027-01-15", 29, True, 14, True)
+    assert res_goog["timing_status"] == "WAIT_FOR_BOUNCE"
+    assert res_goog["target_contract"]["strike"] == 300.0
+    assert res_goog["expires_before_earnings"] is True
+
+    # 2. ADVANTAGEOUS_NOW: upper half of 20d range & above EMA20
+    pos_ready = dict(pos_goog, live_price=288.0, technicals={**pos_goog["technicals"], "ema20": 280.0})
+    quotes_ready = [
+        {"strike": 310.0, "bid": 3.40, "ask": 3.60, "last": 3.50, "open_interest": 5000, "volume": 900, "iv": 0.35},
+    ]
+    res_ready = evaluate_covered_call_timing(pos_ready, quotes_ready, "2027-01-15", 29, True, 14, True)
+    assert res_ready["timing_status"] == "ADVANTAGEOUS_NOW"
+
+    # 3. HOLD_OFF_TAX_HARVEST: taxable year-end harvest candidate with liquid options
+    pos_slv = {
+        "symbol": "SLV", "live_price": 39.29, "avg_cost": 66.83, "uncovered_lot_contracts": 1,
+        "covered_call_contracts_open": 0, "preliminary_action": "TAX_LOSS_HARVEST_OR_TRIM",
+        "live_gain_usd": -2753.50,
+        "technicals": {"ema20": 38.50, "high_20d": 43.30, "low_20d": 34.48, "resistance_level": 42.55,
+                       "resistance_label": "50-day avg", "days_to_earnings": None},
+    }
+    quotes_slv = [{"strike": 42.0, "bid": 1.05, "ask": 1.08, "last": 1.06, "open_interest": 7531, "volume": 500, "iv": 0.468}]
+    res_slv = evaluate_covered_call_timing(pos_slv, quotes_slv, "2027-01-15", 29, True, 14, True)
+    assert res_slv["timing_status"] == "HOLD_OFF_TAX_HARVEST"
+    assert res_slv["if_holding_instead"] == "ADVANTAGEOUS_NOW"
+
+    # 4. WAIT_LOW_YIELD: tiny premium ($8/contract)
+    pos_et = {
+        "symbol": "ET", "live_price": 18.68, "avg_cost": 19.77, "uncovered_lot_contracts": 2,
+        "covered_call_contracts_open": 0, "preliminary_action": "HOLD_WATCH", "live_gain_usd": -218.36,
+        "technicals": {"ema20": 18.60, "high_20d": 19.50, "low_20d": 18.21, "resistance_level": 19.54,
+                       "resistance_label": "50-day avg", "days_to_earnings": 61},
+    }
+    quotes_et = [{"strike": 20.0, "bid": 0.07, "ask": 0.09, "last": 0.08, "open_interest": 116287, "volume": 400, "iv": 0.223}]
+    res_et = evaluate_covered_call_timing(pos_et, quotes_et, "2027-01-15", 29, True, 14, True)
+    assert res_et["timing_status"] == "WAIT_LOW_YIELD"
+
+    # 5. SKIP_ILLIQUID: $0 bid
+    quotes_bad = [{"strike": 83.0, "bid": 0.0, "ask": 0.25, "last": 0.20, "open_interest": 24, "volume": 0, "iv": 0.152}]
+    res_vo = evaluate_covered_call_timing(pos_et | {"symbol": "VO", "live_price": 79.15}, quotes_bad, "2027-01-15", 29, True, 14, True)
+    assert res_vo["timing_status"] == "SKIP_ILLIQUID"
+
+
