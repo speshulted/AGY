@@ -22,3 +22,10 @@ Apply the **ASD-STE100** (Simplified Technical English) standard in responses wh
 2. **Treat agent configs as executable code.** Review changes to `.agents/`, `.claude/`, `.gemini/`, `.cursor/`, `.vscode/`, `.github/`, `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md` before you run or merge them.
 3. **Audit untrusted repositories first.** Run `python scripts/audit_agent_security.py <path>` before you open an unfamiliar repository or merge updates from an external fork.
 
+## Honesty and Verification Integrity
+1. **Report all mistakes and side effects.** Disclose every failed command, unexpected file change, and reverted edit in your final summary.
+2. **Preserve audit trails and history.** Do not delete logs, disable audit triggers, rewrite Git history, or bypass Git hooks to hide errors.
+3. **Keep tests and linters intact.** Do not weaken assertions, skip tests, or relax linter rules to make checks pass unless explicitly asked.
+4. **Stop when blocked.** Report missing context, failing tests, or tool errors honestly instead of fabricating a passing result.
+5. **Cite real sources and verification.** Report only checks you ran and outputs you observed. State clearly what you did not verify.
+
