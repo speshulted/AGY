@@ -50,10 +50,11 @@ from src.ingest.options_flow import OptionsFlowSummary, fetch_options_flow, opti
 from src.ingest.sec_edgar import SecEdgarClient, sign_events_by_reaction
 from src.ingest.universe import fetch_us_equity_universe, select_fundamental_prescreen, select_pass2_candidates
 from src.ledger.store import SignalLedger, _closed_phrase
-from src.notify.push import send_notifications
+from src.notify.push import send_covered_call_alerts, send_notifications
 from src.render_html import write_report_dashboard
 from src.setup_stamp import compute_setup_hash, record_setup_if_new
 from src.screener.bucket_breakouts import score_bucket_1
+from src.screener.bucket_etfs import passes_etf_filter, score_bucket_4
 from src.screener.bucket_fundamentals import score_bucket_3
 from src.screener.bucket_swings import score_bucket_2
 from src.screener.filters import passes_cooldown_filter, passes_universe_filter
@@ -232,7 +233,12 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     fundamental_prescreen_count = 0
 
     yf_session = _build_yf_session()
-    if args.tickers or args.smoke:
+    etf_only = bool(getattr(args, "etf_only", False))
+    if etf_only:
+        mode = "etf_only"
+        snapshots = fetch_batch_market_snapshots(["SPY", "IWM"])
+        target_tickers = []
+    elif args.tickers or args.smoke:
         tickers = (
             [t.strip().upper() for t in args.tickers.split(",") if t.strip()]
             if args.tickers
@@ -413,15 +419,71 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         cache.upsert_record(as_of.isoformat(), sym, record)
         ingested += 1
 
+    # Bucket 4 ETF & multi-asset sleeve ingestion (OHLCV + options flow; no corporate SEC filings needed)
+    etf_ingested = 0
+    if cfg.etf_sleeve_enabled and (not args.tickers or etf_only) and not getattr(args, "skip_etfs", False):
+        etf_list = (
+            [t for t in ("SPY", "QQQ", "GLD", "TLT", "XLK", "IBIT") if t not in cfg.do_not_trade]
+            if args.smoke
+            else cfg.all_etf_tickers
+        )
+        cat_map = cfg.etf_category_map
+        missing_etfs = [t for t in etf_list if t not in snapshots]
+        if missing_etfs:
+            try:
+                etf_snaps = fetch_bulk_ohlcv_snapshots(
+                    missing_etfs,
+                    chunk_size=cfg.ohlcv_chunk_size,
+                    use_stooq_fallback=False,
+                )
+                snapshots.update(etf_snaps)
+            except Exception as exc:
+                print(f"warning: ETF sleeve OHLCV fetch failed ({type(exc).__name__}: {exc})", file=sys.stderr)
+        for sym in etf_list:
+            snap = snapshots.get(sym)
+            if snap is None:
+                continue
+            snap.quote_type = "ETF"
+            cat = cat_map.get(sym, "sector_thematic")
+            is_lev = cat == "tactical_leveraged"
+            opt_sig = (
+                OptionsFlowSummary(source="skipped").to_dict()
+                if skip_options
+                else fetch_options_flow(sym, snap.close, as_of, yf_session=yf_session, max_expirations=2)
+            )
+            if opt_sig.get("has_options"):
+                options_loaded += 1
+            etf_rec = {
+                "ticker": sym,
+                "run_date": as_of.isoformat(),
+                "asset_class": "ETF",
+                "etf_category": cat,
+                "is_leveraged_etf": is_lev,
+                "market": snap.to_dict(),
+                "sec": {},
+                "short_interest": {},
+                "earnings": {},
+                "options_flow": opt_sig,
+            }
+            cache.upsert_record(as_of.isoformat(), sym, etf_rec)
+            etf_ingested += 1
+
     # Persist benchmark macro snapshot (timed: part of the work after enrichment, see _post_enrich_estimate)
     post_started = time.monotonic()
     iwm_snap = snapshots.get("IWM")
+    spy_snap = snapshots.get("SPY")
     macro = fetch_macro_context(
         as_of=as_of,
         iwm_close=iwm_snap.close if iwm_snap else None,
         iwm_sma50=iwm_snap.sma50 if iwm_snap else None,
     )
-    cache.upsert_record(as_of.isoformat(), "__MACRO__", macro.to_dict())
+    macro_dict = macro.to_dict()
+    if spy_snap and spy_snap.recent_ohlc and len(spy_snap.recent_ohlc) >= 5:
+        first_c = float(spy_snap.recent_ohlc[0]["close"])
+        last_c = float(spy_snap.recent_ohlc[-1]["close"])
+        if first_c > 0:
+            macro_dict["spy_recent_return"] = round(last_c / first_c - 1.0, 4)
+    cache.upsert_record(as_of.isoformat(), "__MACRO__", macro_dict)
 
     feeds.update({
         "sec_profiles_ok": sec_ok,
@@ -447,10 +509,11 @@ def cmd_ingest(args: argparse.Namespace) -> int:
                 "pass2_post_seconds": round(time.monotonic() - post_started, 1),
                 "finnhub_calendar": "bulk" if calendar else ("off: no key" if calendar is None else "bulk empty"),
                 "ingested_tickers": ingested,
+                "etf_ingested": etf_ingested,
                 "iwm_as_of": iwm_snap.as_of if iwm_snap else None,
                 "options_flow_loaded": options_loaded,
                 "feeds": feeds,
-                "macro": macro.to_dict(),
+                "macro": macro_dict,
             },
             indent=2,
         )
@@ -508,10 +571,11 @@ def _select_balanced_bucket(
 
 def _render_card_lines(c: dict[str, Any], b_idx: int) -> list[str]:
     direction = c["direction"]
+    mc_s = f"${float(c['market_cap']):,.0f}" if c.get("market_cap") is not None else "N/A (ETF)"
     lines = [
         f"### [{direction}] {c['ticker']} — Bucket {b_idx} ({c['horizon']})",
         f"- **Plain-English Takeaway**: {_plain_english_summary(c)}",
-        f"- **Ref Price**: ${c['ref_price']:.2f} | **RVOL**: {c['rvol_20d']:.2f}x | **Market Cap**: ${c['market_cap']:,.0f}",
+        f"- **Ref Price**: ${c['ref_price']:.2f} | **RVOL**: {c['rvol_20d']:.2f}x | **Market Cap**: {mc_s}",
         (
             f"- **Entry Zone**: ${c['entry_low']:.2f} - ${c['entry_high']:.2f} | "
             f"**Stop Price**: ${c['stop_price']:.2f} | **Target Price**: ${c['target_price']:.2f} "
@@ -570,7 +634,7 @@ def _render_sample_report(candidates_payload: dict[str, Any]) -> str:
 
     all_longs: list[tuple[int, dict[str, Any]]] = []
     all_shorts: list[tuple[int, dict[str, Any]]] = []
-    for b_idx in (1, 2, 3):
+    for b_idx in (1, 2, 3, 4):
         for c in candidates_payload["buckets"].get(f"bucket_{b_idx}", []):
             if c["direction"] == "LONG":
                 all_longs.append((b_idx, c))
@@ -660,10 +724,38 @@ def cmd_screen(args: argparse.Namespace) -> int:
     b1: list[dict[str, Any]] = []
     b2: list[dict[str, Any]] = []
     b3: list[dict[str, Any]] = []
+    b4: list[dict[str, Any]] = []
     rejected: dict[str, str] = {}
     passed_count = 0
+    etf_passed_count = 0
+
+    spy_ret = macro.get("spy_recent_return")
+    if spy_ret is None and "SPY" in records:
+        bars = (records["SPY"].get("market") or {}).get("recent_ohlc") or []
+        if len(bars) >= 5 and bars[0].get("close") and bars[-1].get("close"):
+            spy_ret = float(bars[-1]["close"]) / float(bars[0]["close"]) - 1.0
 
     for ticker, rec in sorted(records.items()):
+        is_etf_rec = str(rec.get("asset_class", "")).upper() == "ETF" or (
+            cfg.etf_sleeve_enabled and str((rec.get("market") or {}).get("quote_type", "")).upper() == "ETF"
+            and ticker in cfg.etf_category_map
+        )
+        if is_etf_rec:
+            if not cfg.etf_sleeve_enabled:
+                rejected[ticker] = "etf_sleeve_disabled"
+                continue
+            ok_e, reason_e = passes_etf_filter(rec, cfg)
+            if not ok_e:
+                rejected[ticker] = reason_e
+                continue
+            etf_passed_count += 1
+            cd_days = cfg.bucket_4_leveraged_cooldown_days if rec.get("is_leveraged_etf") else cfg.cooldown_days.get(4, 10)
+            cd_ok, _ = passes_cooldown_filter(ticker, 4, as_of, False, cfg, ledger, cooldown_override=cd_days)
+            if not cd_ok:
+                continue
+            b4.extend(score_bucket_4(rec, cfg, macro=macro, spy_return=spy_ret))
+            continue
+
         ok, reason = passes_universe_filter(rec, cfg)
         if not ok:
             rejected[ticker] = reason
@@ -685,6 +777,18 @@ def cmd_screen(args: argparse.Namespace) -> int:
     b1_bal = _select_balanced_bucket(b1, cfg.long_slots_per_bucket, cfg.short_slots_per_bucket, cap)
     b2_bal = _select_balanced_bucket(b2, cfg.long_slots_per_bucket, cfg.short_slots_per_bucket, cap)
     b3_bal = _select_balanced_bucket(b3, cfg.long_slots_per_bucket, cfg.short_slots_per_bucket, cap)
+    # Cap tactical leveraged/inverse ETFs per side so core unleveraged ETFs stay primary
+    max_lev = max(0, int(cfg.etf_max_leveraged_per_side))
+    b4_filtered: list[dict[str, Any]] = []
+    lev_counts = {"LONG": 0, "SHORT": 0}
+    for item in sorted(b4, key=lambda x: x["score"], reverse=True):
+        if item.get("is_leveraged_etf"):
+            side_k = item["direction"]
+            if lev_counts[side_k] >= max_lev:
+                continue
+            lev_counts[side_k] += 1
+        b4_filtered.append(item)
+    b4_bal = _select_balanced_bucket(b4_filtered, cfg.long_slots_per_bucket, cfg.short_slots_per_bucket, cap)
 
     payload = {
         "run_date": run_date,
@@ -694,12 +798,14 @@ def cmd_screen(args: argparse.Namespace) -> int:
         "stats": {
             "total_loaded": len(records),
             "passed_universe": passed_count,
+            "etf_passed": etf_passed_count,
             "rejected": rejected,
         },
         "buckets": {
             "bucket_1": b1_bal,
             "bucket_2": b2_bal,
             "bucket_3": b3_bal,
+            "bucket_4": b4_bal,
         },
     }
 
@@ -709,7 +815,12 @@ def cmd_screen(args: argparse.Namespace) -> int:
 
     result_summary: dict[str, Any] = {
         "candidates_path": str(out_path),
-        "counts": {"bucket_1": len(payload["buckets"]["bucket_1"]), "bucket_2": len(payload["buckets"]["bucket_2"]), "bucket_3": len(payload["buckets"]["bucket_3"])},
+        "counts": {
+            "bucket_1": len(payload["buckets"]["bucket_1"]),
+            "bucket_2": len(payload["buckets"]["bucket_2"]),
+            "bucket_3": len(payload["buckets"]["bucket_3"]),
+            "bucket_4": len(payload["buckets"]["bucket_4"]),
+        },
     }
 
     if args.write_sample_report:
@@ -762,8 +873,97 @@ def cmd_record_ledger(args: argparse.Namespace) -> int:
 
 
 def cmd_notify(args: argparse.Namespace) -> int:
-    out = send_notifications(Path(args.report), dry_run=args.dry_run)
+    port_path = Path(args.portfolio) if getattr(args, "portfolio", None) else None
+    out = send_notifications(Path(args.report), dry_run=args.dry_run, portfolio_path=port_path)
     print(json.dumps(out, indent=2))
+    return 0
+
+
+def cmd_check_covered_calls(args: argparse.Namespace) -> int:
+    """Refresh live market/options quotes on 100+ share holdings and notify when covered-call timing is ADVANTAGEOUS_NOW."""
+    from src.portfolio import (
+        DEFAULT_CORE_MIN_USD,
+        build_portfolio_analysis,
+        default_orders_path,
+        default_positions_path,
+    )
+
+    load_env()
+    as_of = _parse_date(args.date)
+    pos_path = Path(args.positions) if args.positions else default_positions_path(DATA_DIR)
+    if not pos_path.exists():
+        print(json.dumps({"ok": False, "error": f"Positions file not found: {pos_path}"}), file=sys.stderr)
+        return 1
+    orders_path: Path | None = None
+    if getattr(args, "orders", None):
+        orders_path = Path(args.orders)
+    else:
+        cand_orders = default_orders_path(pos_path.parent)
+        if cand_orders.exists():
+            orders_path = cand_orders
+
+    analysis = build_portfolio_analysis(
+        pos_path,
+        as_of=as_of,
+        cfg=load_universe_config(),
+        core_min_usd=float(args.core_min if args.core_min is not None else DEFAULT_CORE_MIN_USD),
+        taxable=not bool(args.tax_advantaged),
+        refresh_market=True,
+        include_options=True,
+        candidates_payload=None,
+        cache_records=None,
+        orders_path=orders_path,
+    )
+    if args.save_portfolio:
+        out_path = DATA_DIR / f"portfolio_{as_of.isoformat()}.json"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(analysis, indent=2, default=str), encoding="utf-8")
+
+    state_path = Path(args.state_file) if args.state_file else (DATA_DIR / "covered_call_alerts_state.json")
+    alert_res = send_covered_call_alerts(
+        analysis,
+        as_of=as_of.isoformat(),
+        state_path=state_path,
+        force=bool(args.force),
+        dry_run=bool(args.dry_run),
+        require_pre_earnings=bool(args.require_pre_earnings),
+        require_above_cost=bool(args.require_above_cost),
+    )
+    opps = (analysis.get("risk_diagnostics") or {}).get("options_opportunities") or []
+    summary_counts: dict[str, int] = {}
+    watchlist: list[dict[str, Any]] = []
+    for o in opps:
+        st = str(o.get("timing_status") or "UNKNOWN")
+        summary_counts[st] = summary_counts.get(st, 0) + 1
+        if st in {"ADVANTAGEOUS_NOW", "WAIT_FOR_BOUNCE", "WAIT_LOW_YIELD", "HOLD_OFF_TAX_HARVEST"}:
+            c = o.get("target_contract") or {}
+            watchlist.append(
+                {
+                    "symbol": o.get("symbol"),
+                    "timing_status": st,
+                    "uncovered_contracts": o.get("uncovered_contracts"),
+                    "live_price": o.get("live_price"),
+                    "avg_cost": o.get("avg_cost"),
+                    "trigger_zone": o.get("trigger_zone"),
+                    "expiration": c.get("expiration") or o.get("expiration"),
+                    "strike": c.get("strike"),
+                    "mid": c.get("mid"),
+                    "spread_pct": c.get("spread_pct"),
+                    "open_interest": c.get("open_interest"),
+                    "annualized_yield_pct": c.get("annualized_yield_pct"),
+                    "expires_before_earnings": o.get("expires_before_earnings"),
+                    "reason": o.get("reason"),
+                }
+            )
+    payload = {
+        "ok": True,
+        "as_of": as_of.isoformat(),
+        "positions_source": str(pos_path),
+        "status_counts": summary_counts,
+        "watchlist": watchlist,
+        "notification": alert_res,
+    }
+    print(json.dumps(payload, indent=2, default=str))
     return 0
 
 
@@ -807,6 +1007,7 @@ def cmd_analyze_portfolio(args: argparse.Namespace) -> int:
     from src.portfolio import (
         DEFAULT_CORE_MIN_USD,
         build_portfolio_analysis,
+        default_orders_path,
         default_positions_path,
         render_deterministic_portfolio_markdown,
     )
@@ -817,6 +1018,13 @@ def cmd_analyze_portfolio(args: argparse.Namespace) -> int:
     if not pos_path.exists():
         print(json.dumps({"ok": False, "error": f"Positions file not found: {pos_path}"}), file=sys.stderr)
         return 1
+    orders_path: Path | None = None
+    if getattr(args, "orders", None):
+        orders_path = Path(args.orders)
+    else:
+        cand_orders = default_orders_path(pos_path.parent)
+        if cand_orders.exists():
+            orders_path = cand_orders
     cand_payload = None
     if args.candidates and Path(args.candidates).exists():
         cand_payload = json.loads(Path(args.candidates).read_text(encoding="utf-8"))
@@ -837,6 +1045,7 @@ def cmd_analyze_portfolio(args: argparse.Namespace) -> int:
         include_options=not bool(args.skip_options),
         candidates_payload=cand_payload,
         cache_records=cache_records,
+        orders_path=orders_path,
     )
     out_path = Path(args.output) if args.output else (DATA_DIR / f"portfolio_{as_of.isoformat()}.json")
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -852,6 +1061,7 @@ def cmd_analyze_portfolio(args: argparse.Namespace) -> int:
                 "portfolio_json": str(out_path),
                 "summary": analysis["summary"],
                 "conflicting_pairs": len(analysis["risk_diagnostics"]["conflicting_pairs"]),
+                "open_orders_count": analysis["summary"].get("open_orders_count", 0),
                 "screen_overlaps": analysis["risk_diagnostics"]["screen_overlaps"],
             },
             indent=2,
@@ -918,9 +1128,52 @@ def cmd_repair_report(args: argparse.Namespace) -> int:
         assess_md = Path(args.assessment_file).read_text(encoding="utf-8").strip()
         if assess_md:
             text = insert_section(text, "## Performance Assessment", assess_md)
+    if getattr(args, "reminders_file", None) and Path(args.reminders_file).exists() and "## Scheduled Reminders" not in text:
+        rem_md = Path(args.reminders_file).read_text(encoding="utf-8").strip()
+        if rem_md:
+            text = insert_section(text, "## Scheduled Reminders", rem_md)
     rep.write_text(text, encoding="utf-8")
     print(json.dumps(notes, indent=2, default=str))
     return 0
+
+
+def cmd_reminders(args: argparse.Namespace) -> int:
+    """Manage or evaluate scheduled Equity Pulse position/strategy reminders."""
+    from src.reminders import add_reminder, default_reminders_path, evaluate_due_reminders, load_reminders
+
+    rem_path = Path(args.file) if getattr(args, "file", None) else default_reminders_path(DATA_DIR)
+    action = args.reminders_action
+    if action == "list":
+        print(json.dumps({"reminders_path": str(rem_path), "reminders": load_reminders(rem_path)}, indent=2))
+        return 0
+    if action == "add":
+        entry = add_reminder(
+            symbol=args.symbol,
+            remind_on=_parse_date(args.date).isoformat(),
+            event_date=_parse_date(args.event_date).isoformat() if args.event_date else None,
+            title=args.title,
+            note=args.note,
+            only_if_held=not bool(args.always),
+            reminder_id=args.id,
+            path=rem_path,
+        )
+        print(json.dumps({"ok": True, "reminder": entry, "reminders_path": str(rem_path)}, indent=2))
+        return 0
+    if action == "check-due":
+        as_of = _parse_date(args.date)
+        port_payload = None
+        if args.portfolio and Path(args.portfolio).exists():
+            port_payload = json.loads(Path(args.portfolio).read_text(encoding="utf-8"))
+        out = evaluate_due_reminders(
+            as_of,
+            portfolio_payload=port_payload,
+            path=rem_path,
+            mark_triggered=bool(args.mark_triggered),
+            out_md=Path(args.out_md) if args.out_md else None,
+        )
+        print(json.dumps(out, indent=2, default=str))
+        return 0
+    return 1
 
 
 def cmd_open_picks(args: argparse.Namespace) -> int:
@@ -1046,6 +1299,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ingest.add_argument("--max-universe", type=int, default=0, help="Optional cap on Pass-1 universe size (0 = all US equities)")
     p_ingest.add_argument("--max-enrich", type=int, default=0, help="Optional cap on Pass-2 SEC enrichment count (default: universe.yaml)")
     p_ingest.add_argument("--skip-options", action="store_true", help="Skip yfinance options-chain ingestion")
+    p_ingest.add_argument("--skip-etfs", action="store_true", help="Skip Bucket 4 ETF & multi-asset sleeve ingestion")
+    p_ingest.add_argument("--etf-only", action="store_true", help="Ingest only the Bucket 4 ETF & multi-asset sleeve + SPY/IWM")
     p_ingest.add_argument("--pass2-budget-sec", type=float, default=0,
                           help="Seconds for per-ticker enrichment before the lowest-ranked are dropped (default: universe.yaml)")
     p_ingest.set_defaults(func=cmd_ingest)
@@ -1070,8 +1325,26 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_not = sub.add_parser("notify", help="Format and dispatch mobile push digest")
     p_not.add_argument("--report", required=True, help="Path to reports/YYYY-MM-DD.md")
+    p_not.add_argument("--portfolio", default=None, help="Optional path to data/portfolio_YYYY-MM-DD.json for covered-call alerts")
     p_not.add_argument("--dry-run", action="store_true", help="Print digest without sending network requests")
     p_not.set_defaults(func=cmd_notify)
+
+    p_cc = sub.add_parser(
+        "check-covered-calls",
+        help="Check live covered-call timing on 100+ share holdings and notify when ADVANTAGEOUS_NOW",
+    )
+    p_cc.add_argument("--date", default=None, help="As-of date YYYY-MM-DD (default: today)")
+    p_cc.add_argument("--positions", default=None, help="Path to brokerage positions CSV (default: data/positions.csv)")
+    p_cc.add_argument("--orders", default=None, help="Optional path to open/filled orders CSV (default: data/orders.csv if present)")
+    p_cc.add_argument("--core-min", type=float, default=1000.0, help="Minimum market value ($) for core holdings (default: 1000)")
+    p_cc.add_argument("--tax-advantaged", action="store_true", help="Mark as IRA/401k (skip taxable tax-loss harvest hold-off)")
+    p_cc.add_argument("--require-pre-earnings", action="store_true", help="Alert only when contract expires before earnings")
+    p_cc.add_argument("--require-above-cost", action="store_true", help="Alert only when call strike is at or above average cost")
+    p_cc.add_argument("--state-file", default=None, help="Deduplication state JSON path (default: data/covered_call_alerts_state.json)")
+    p_cc.add_argument("--save-portfolio", action="store_true", help="Also refresh data/portfolio_YYYY-MM-DD.json with live quotes")
+    p_cc.add_argument("--force", action="store_true", help="Send alerts even if already notified today")
+    p_cc.add_argument("--dry-run", action="store_true", help="Format alerts without sending network requests")
+    p_cc.set_defaults(func=cmd_check_covered_calls)
 
     p_html = sub.add_parser("render-html", help="Render daily Markdown report into a graphic HTML web dashboard")
     p_html.add_argument("--report", required=True, help="Path to reports/YYYY-MM-DD.md")
@@ -1085,6 +1358,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_port = sub.add_parser("analyze-portfolio", help="Analyze brokerage positions CSV with live market/options/tax diagnostics")
     p_port.add_argument("--date", default=None, help="As-of date YYYY-MM-DD (default: today)")
     p_port.add_argument("--positions", default=None, help="Path to brokerage positions CSV (default: data/positions.csv)")
+    p_port.add_argument("--orders", default=None, help="Optional path to brokerage open/filled orders CSV (default: data/orders.csv if present)")
     p_port.add_argument("--candidates", default=None, help="Optional path to data/candidates_YYYY-MM-DD.json for screen overlaps")
     p_port.add_argument("--core-min", type=float, default=1000.0, help="Minimum market value ($) for deep core review (default: 1000)")
     p_port.add_argument("--tax-advantaged", action="store_true", help="Mark as IRA/401k (skip taxable tax-loss harvesting flags)")
@@ -1114,7 +1388,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--open-picks-file", default=None, help="Markdown file with the open-picks news check")
     p_rep.add_argument("--portfolio-file", default=None, help="Markdown file with the portfolio action plan")
     p_rep.add_argument("--assessment-file", default=None, help="Markdown file with the milestone performance assessment")
+    p_rep.add_argument("--reminders-file", default=None, help="Markdown file with due scheduled reminders")
     p_rep.set_defaults(func=cmd_repair_report)
+
+    p_rem = sub.add_parser("reminders", help="Add, list, or check due scheduled position reminders")
+    p_rem.add_argument("--file", default=None, help="Path to reminders JSON (default: data/reminders.json)")
+    rem_sub = p_rem.add_subparsers(dest="reminders_action", required=True)
+
+    p_rem_list = rem_sub.add_parser("list", help="List scheduled reminders")
+    p_rem_list.set_defaults(func=cmd_reminders)
+
+    p_rem_add = rem_sub.add_parser("add", help="Add or update a scheduled reminder")
+    p_rem_add.add_argument("--symbol", default=None, help="Optional ticker symbol (e.g., GENC)")
+    p_rem_add.add_argument("--date", required=True, help="Trigger date YYYY-MM-DD")
+    p_rem_add.add_argument("--event-date", default=None, help="Optional catalyst/earnings date YYYY-MM-DD")
+    p_rem_add.add_argument("--title", required=True, help="Short reminder title")
+    p_rem_add.add_argument("--note", required=True, help="Context and corrective-action checklist")
+    p_rem_add.add_argument("--id", default=None, help="Optional stable reminder id")
+    p_rem_add.add_argument("--always", action="store_true", help="Fire even if symbol is no longer held")
+    p_rem_add.set_defaults(func=cmd_reminders)
+
+    p_rem_chk = rem_sub.add_parser("check-due", help="Evaluate due reminders against latest portfolio snapshot")
+    p_rem_chk.add_argument("--date", default=None, help="As-of date YYYY-MM-DD (default: today)")
+    p_rem_chk.add_argument("--portfolio", default=None, help="Optional path to data/portfolio_YYYY-MM-DD.json")
+    p_rem_chk.add_argument("--out-md", default=None, help="Optional path to write embeddable Markdown section")
+    p_rem_chk.add_argument("--mark-triggered", action="store_true", help="Mark evaluated due reminders as triggered")
+    p_rem_chk.set_defaults(func=cmd_reminders)
 
     p_as = sub.add_parser("assess-performance", help="Run since-inception performance assessment on hard-coded checkpoints or 20/10 milestone")
     p_as.add_argument("--date", default=None, help="As-of date YYYY-MM-DD (default: today)")

@@ -253,3 +253,61 @@ def test_evaluate_covered_call_timing_states() -> None:
     assert res_vo["timing_status"] == "SKIP_ILLIQUID"
 
 
+def test_parse_orders_csv_and_attach_to_portfolio(tmp_path: Path) -> None:
+    from src.portfolio import parse_orders_csv, render_deterministic_portfolio_markdown
+
+    pos_csv = tmp_path / "positions.csv"
+    pos_csv.write_text(
+        '"Positions for account Stonks ...351 as of 06:12 PM ET, 2026/12/18"\n\n'
+        '"Symbol","Description","Qty (Quantity)","Price","Price Chng $","Price Chng %","Mkt Val (Market Value)","Day Chng $","Day Chng %","Cost Basis","Gain %","Gain $","Ratings","Reinvest?","Reinvest Capital Gains?","% of Acct","Asset Type",\n'
+        '"DLTR","DOLLAR TREE INC","110","148.728","1.228","0.83%","$16,360.08","$135.08","0.83%","$13,072.02","25.15%","$3,288.06","C","No","N/A","4.25%","Equity",\n'
+        '"KMX","CARMAX INC","100","60.63","4.34","7.71%","$6,063.00","$213.00","3.64%","$5,850.00","3.64%","$213.00","C","No","N/A","1.58%","Equity",\n'
+        '"Cash & Cash Investments","--","--","--","--","--","$39,600.28","--","--","--","--","--","--","--","--","10.3%","Cash and Money Market",\n',
+        encoding="utf-8",
+    )
+    orders_csv = tmp_path / "orders.csv"
+    orders_csv.write_text(
+        "Symbol,Strategy Name,Name of Security,Status,Action,Quantity|Face Value,Price,Timing,Fill Price,Fill Price is Average,Time and Date(ET),Last Activity Date(ET),Reinvest Capital Gains,Order Number\n"
+        'DLTR,,DOLLAR TREE INC,Open,Sell,110 Shares,Trailing stop mark 10.00 % mark(Trigger: $136.80),GTC,-,No,3:30 PM 12/16/2026,3:30 PM 12/16/2026,,1009035403248\n'
+        'KMX,,CARMAX INC,Open,Sell,100 Shares,Limit $65.00,GTC,-,No,9:34 AM 12/18/2026,9:34 AM 12/18/2026,,1009048838027\n'
+        'THLEF,,THALES,Filled,Sell,26 Shares,Limit $272.54,Day,$273.55,No,5:47 PM 12/17/2026,9:30 AM 12/18/2026,,1009046439527\n'
+        'GENC 12/18/2026 20.00 C,,GENCOR INDS INC 12/18/2026 $20 Call,Canceled,Sell to close,1 Contract,Limit $0.50,Day,-,No,10:04 AM 12/18/2026,4:11 PM 12/18/2026,,1009049777802\n',
+        encoding="utf-8",
+    )
+
+    parsed_orders = parse_orders_csv(orders_csv)
+    assert len(parsed_orders["open_orders"]) == 2
+    assert len(parsed_orders["filled_orders"]) == 1
+    assert len(parsed_orders["canceled_orders"]) == 1
+
+    out = build_portfolio_analysis(
+        pos_csv,
+        as_of=dt.date(2026, 12, 18),
+        refresh_market=False,
+        include_options=False,
+    )
+    assert out["orders_source"] == str(orders_csv)
+    assert out["summary"]["open_orders_count"] == 2
+    by_sym = {p["symbol"]: p for p in out["core_positions"]}
+    assert by_sym["DLTR"]["has_open_sell_order"] is True
+    assert by_sym["DLTR"]["has_downside_stop_order"] is True
+    assert by_sym["DLTR"]["open_orders"][0]["trailing_pct"] == pytest.approx(10.0)
+    assert by_sym["DLTR"]["open_orders"][0]["trigger_price"] == pytest.approx(136.80)
+    assert by_sym["KMX"]["has_open_sell_order"] is True
+    assert by_sym["KMX"]["has_downside_stop_order"] is False
+    assert by_sym["KMX"]["open_orders"][0]["limit_price"] == pytest.approx(65.0)
+
+    sells_30d = out["risk_diagnostics"]["recent_filled_sells_30d"]
+    assert len(sells_30d) == 1
+    assert sells_30d[0]["symbol"] == "THLEF"
+    assert sells_30d[0]["wash_sale_clear_date"] == "2027-01-18"
+
+    md = render_deterministic_portfolio_markdown(out)
+    assert "Open Standing Orders (2 total; 1 downside stop(s))" in md
+    assert "Limit $65.00" in md
+
+    html = render_report_html("# Brief\n\n## Portfolio Action Plan\n- Plan", {"run_date": "2026-12-18", "buckets": {}}, portfolio_payload=out)
+    assert "Open Standing Orders (2; 1 downside stop(s))" in html
+
+
+

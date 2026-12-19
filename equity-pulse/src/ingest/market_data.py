@@ -241,6 +241,10 @@ def _build_yf_session() -> Any:
 
     ca_bundle = os.environ.get("CURL_CA_BUNDLE") or os.environ.get("REQUESTS_CA_BUNDLE")
     if not ca_bundle:
+        from src.tls import configure_system_tls
+
+        ca_bundle = configure_system_tls()
+    if not ca_bundle:
         return None
     try:
         from curl_cffi import requests as curl_requests

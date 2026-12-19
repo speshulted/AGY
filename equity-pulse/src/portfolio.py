@@ -250,6 +250,159 @@ def parse_positions_csv(path: Path, cfg: UniverseConfig | None = None) -> dict[s
     }
 
 
+def _parse_order_qty(raw: str | None) -> tuple[float | None, str]:
+    s = (raw or "").strip()
+    if not s:
+        return None, "unknown"
+    if s.startswith("$"):
+        return _parse_money(s), "dollars"
+    m = re.search(r"([0-9][0-9,]*(?:\.[0-9]+)?)\s*(shares?|contracts?)?", s, re.IGNORECASE)
+    if not m:
+        return None, "unknown"
+    qty = float(m.group(1).replace(",", ""))
+    unit_raw = (m.group(2) or "shares").lower()
+    unit = "contracts" if unit_raw.startswith("contract") else "shares"
+    return qty, unit
+
+
+def _parse_order_price_spec(raw: str | None) -> dict[str, Any]:
+    s = (raw or "").strip()
+    sl = s.lower()
+    out: dict[str, Any] = {
+        "price_raw": s,
+        "order_type": "Other",
+        "limit_price": None,
+        "stop_price": None,
+        "trigger_price": None,
+        "trailing_pct": None,
+        "is_downside_stop": False,
+    }
+    if not s:
+        return out
+    if sl == "market":
+        out["order_type"] = "Market"
+        return out
+    if "trailing stop" in sl:
+        out["order_type"] = "Trailing Stop"
+        out["is_downside_stop"] = True
+        m_pct = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*%", s)
+        if m_pct:
+            out["trailing_pct"] = float(m_pct.group(1))
+        m_trig = re.search(r"trigger:\s*\$?([0-9][0-9,]*(?:\.[0-9]+)?)", s, re.IGNORECASE)
+        if m_trig:
+            out["trigger_price"] = float(m_trig.group(1).replace(",", ""))
+        return out
+    if "stop" in sl and "limit" in sl:
+        out["order_type"] = "Stop Limit"
+        out["is_downside_stop"] = True
+        m_stop = re.search(r"stop\s+\$?([0-9][0-9,]*(?:\.[0-9]+)?)", s, re.IGNORECASE)
+        m_lim = re.search(r"limit\s+\$?([0-9][0-9,]*(?:\.[0-9]+)?)", s, re.IGNORECASE)
+        if m_stop:
+            out["stop_price"] = float(m_stop.group(1).replace(",", ""))
+            out["trigger_price"] = out["stop_price"]
+        if m_lim:
+            out["limit_price"] = float(m_lim.group(1).replace(",", ""))
+        return out
+    if sl.startswith("stop"):
+        out["order_type"] = "Stop"
+        out["is_downside_stop"] = True
+        m_stop = re.search(r"\$?([0-9][0-9,]*(?:\.[0-9]+)?)", s)
+        if m_stop:
+            out["stop_price"] = float(m_stop.group(1).replace(",", ""))
+            out["trigger_price"] = out["stop_price"]
+        return out
+    if "limit" in sl:
+        out["order_type"] = "Limit"
+        m_lim = re.search(r"\$?([0-9][0-9,]*(?:\.[0-9]+)?)", s)
+        if m_lim:
+            out["limit_price"] = float(m_lim.group(1).replace(",", ""))
+        return out
+    return out
+
+
+def _parse_schwab_order_date(raw: str | None) -> str | None:
+    s = (raw or "").strip()
+    m = re.search(r"(\d{1,2})/(\d{1,2})/(\d{4})", s)
+    if not m:
+        return None
+    try:
+        return dt.date(int(m.group(3)), int(m.group(1)), int(m.group(2))).isoformat()
+    except ValueError:
+        return None
+
+
+def parse_orders_csv(path: Path) -> dict[str, Any]:
+    """Parse a brokerage Order Status CSV export (e.g., Schwab) into open, filled, and canceled orders."""
+    text = Path(path).read_text(encoding="utf-8-sig")
+    lines = text.splitlines()
+    header_idx = None
+    for idx, ln in enumerate(lines):
+        if ln.lstrip().startswith('"Symbol"') or ln.lstrip().startswith("Symbol,"):
+            header_idx = idx
+            break
+    if header_idx is None:
+        raise ValueError(f"Could not locate 'Symbol' header row in orders CSV: {path}")
+
+    reader = csv.DictReader(io.StringIO("\n".join(lines[header_idx:])))
+
+    def _get(row: dict[str, Any], *prefixes: str) -> str:
+        for k, v in row.items():
+            if not k:
+                continue
+            kl = k.strip().lower()
+            for pref in prefixes:
+                if kl == pref or kl.startswith(pref):
+                    return (v or "").strip()
+        return ""
+
+    open_orders: list[dict[str, Any]] = []
+    filled_orders: list[dict[str, Any]] = []
+    canceled_orders: list[dict[str, Any]] = []
+
+    for row in reader:
+        sym = _get(row, "symbol").strip().upper()
+        if not sym:
+            continue
+        status = _get(row, "status").strip()
+        action = _get(row, "action").strip()
+        qty, qty_unit = _parse_order_qty(_get(row, "quantity"))
+        price_spec = _parse_order_price_spec(_get(row, "price"))
+        timing = _get(row, "timing").strip()
+        fill_price = _parse_money(_get(row, "fill price"))
+        placed_at = _get(row, "time and date")
+        last_activity_at = _get(row, "last activity date")
+        activity_date = _parse_schwab_order_date(last_activity_at) or _parse_schwab_order_date(placed_at)
+        rec = {
+            "symbol": sym,
+            "strategy_name": _get(row, "strategy name") or None,
+            "name": _get(row, "name of security"),
+            "status": status,
+            "action": action,
+            "qty": qty,
+            "qty_unit": qty_unit,
+            **price_spec,
+            "timing": timing,
+            "fill_price": fill_price,
+            "placed_at": placed_at,
+            "last_activity_at": last_activity_at,
+            "activity_date": activity_date,
+            "order_number": _get(row, "order number") or None,
+        }
+        sl = status.lower()
+        if sl == "open":
+            open_orders.append(rec)
+        elif sl == "filled":
+            filled_orders.append(rec)
+        elif sl in {"canceled", "cancelled", "expired"}:
+            canceled_orders.append(rec)
+
+    return {
+        "open_orders": open_orders,
+        "filled_orders": filled_orders,
+        "canceled_orders": canceled_orders,
+    }
+
+
 def detect_conflicting_pairs(positions: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Detect inverse/short ETFs held simultaneously against the same underlying stock."""
     by_sym = {p["symbol"]: p for p in positions}
@@ -436,7 +589,10 @@ def _fetch_monthly_call_chain(
     except Exception:
         return None, None, False, []
     try:
-        tk = yf.Ticker(symbol)
+        from src.ingest.market_data import _build_yf_session
+
+        session = _build_yf_session()
+        tk = yf.Ticker(symbol, session=session) if session is not None else yf.Ticker(symbol)
         raw_exps = list(tk.options or [])
     except Exception:
         return None, None, False, []
@@ -523,8 +679,11 @@ def evaluate_covered_call_timing(
 
     base: dict[str, Any] = {
         "symbol": pos["symbol"],
+        "live_price": round(float(px), 2) if px else None,
+        "avg_cost": round(float(avg_cost), 2) if avg_cost is not None else None,
         "uncovered_contracts": uncovered,
         "covered_contracts_open": int(pos.get("covered_call_contracts_open") or 0),
+        "has_open_orders": bool(pos.get("open_orders")),
         "expiration": expiration,
         "dte": dte,
         "is_monthly": is_monthly,
@@ -561,7 +720,7 @@ def evaluate_covered_call_timing(
         if mid <= 0:
             continue
         spread_pct = round(abs(ask - bid) / mid * 100.0, 1) if (bid > 0 and ask > 0) else 999.0
-        is_liquid = (bid > 0) and (spread_pct <= 30.0) and (oi >= 50)
+        is_liquid = (bid > 0) and (not crossed) and (spread_pct <= 30.0) and (oi >= 50)
         if is_liquid:
             liquid_found = True
         ann_yield = round((mid / px) * (365.0 / max(dte, 1)) * 100.0, 1)
@@ -666,11 +825,64 @@ def evaluate_covered_call_timing(
     return base
 
 
+def select_actionable_covered_calls(
+    portfolio_payload: dict[str, Any] | None,
+    *,
+    require_pre_earnings: bool = False,
+    require_above_cost: bool = False,
+) -> list[dict[str, Any]]:
+    """Return ADVANTAGEOUS_NOW covered-call opportunities ready for notification."""
+    if not portfolio_payload:
+        return []
+    opps = (portfolio_payload.get("risk_diagnostics") or {}).get("options_opportunities") or []
+    pos_by_sym = {
+        str(p.get("symbol", "")).upper(): p
+        for p in (portfolio_payload.get("core_positions") or [])
+        if p.get("symbol")
+    }
+    ready: list[dict[str, Any]] = []
+    for raw in opps:
+        if str(raw.get("timing_status") or "") != "ADVANTAGEOUS_NOW":
+            continue
+        if int(raw.get("uncovered_contracts") or 0) < 1:
+            continue
+        contract = raw.get("target_contract")
+        if not isinstance(contract, dict):
+            continue
+        if not contract.get("liquid") or contract.get("crossed_quote"):
+            continue
+        if require_pre_earnings and raw.get("expires_before_earnings") is False:
+            continue
+        if require_above_cost and contract.get("above_avg_cost") is False:
+            continue
+
+        item = dict(raw)
+        sym = str(item.get("symbol") or "").upper()
+        pos = pos_by_sym.get(sym) or {}
+        if item.get("live_price") is None and pos.get("live_price") is not None:
+            item["live_price"] = round(float(pos["live_price"]), 2)
+        if item.get("avg_cost") is None and pos.get("avg_cost") is not None:
+            item["avg_cost"] = round(float(pos["avg_cost"]), 2)
+        if "has_open_orders" not in item:
+            item["has_open_orders"] = bool(pos.get("open_orders"))
+        ready.append(item)
+
+    ready.sort(
+        key=lambda x: (
+            x.get("expires_before_earnings") is False,
+            (x.get("target_contract") or {}).get("above_avg_cost") is False,
+            -float((x.get("target_contract") or {}).get("annualized_yield_pct") or 0.0),
+            str(x.get("symbol") or ""),
+        )
+    )
+    return ready
+
+
 def _screen_overlap_map(candidates_payload: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     if not candidates_payload:
         return out
-    for bk in ("bucket_1", "bucket_2", "bucket_3"):
+    for bk in ("bucket_1", "bucket_2", "bucket_3", "bucket_4"):
         for c in (candidates_payload.get("buckets") or {}).get(bk) or []:
             t = str(c.get("ticker", "")).upper()
             if t:
@@ -695,14 +907,57 @@ def build_portfolio_analysis(
     include_options: bool = True,
     candidates_payload: dict[str, Any] | None = None,
     cache_records: dict[str, dict[str, Any]] | None = None,
+    orders_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Parse holdings, refresh live data for core positions, and compute deterministic risk & tax analytics."""
+    """Parse holdings (and optional open/filled orders), refresh live data for core positions, and compute analytics."""
     config = cfg or load_universe_config()
     run_day = as_of or dt.date.today()
     parsed = parse_positions_csv(positions_path, cfg=config)
     holdings = parsed["holdings"]
     cash_usd = parsed["cash_usd"]
     overlap_map = _screen_overlap_map(candidates_payload)
+
+    resolved_orders_path: Path | None = None
+    if orders_path is not None and Path(orders_path).exists():
+        resolved_orders_path = Path(orders_path)
+    elif orders_path is None:
+        sibling_orders = Path(positions_path).parent / "orders.csv"
+        if sibling_orders.exists():
+            resolved_orders_path = sibling_orders
+
+    orders_parsed = parse_orders_csv(resolved_orders_path) if resolved_orders_path else None
+    open_orders_all = (orders_parsed or {}).get("open_orders") or []
+    filled_orders_all = (orders_parsed or {}).get("filled_orders") or []
+    open_orders_by_sym: dict[str, list[dict[str, Any]]] = {}
+    for o in open_orders_all:
+        open_orders_by_sym.setdefault(o["symbol"], []).append(o)
+
+    recent_filled_sells_30d: list[dict[str, Any]] = []
+    for o in filled_orders_all:
+        act_l = str(o.get("action") or "").lower()
+        if not act_l.startswith("sell"):
+            continue
+        act_date_s = o.get("activity_date")
+        if not act_date_s:
+            continue
+        try:
+            act_day = dt.date.fromisoformat(act_date_s)
+        except ValueError:
+            continue
+        days_ago = (run_day - act_day).days
+        if 0 <= days_ago <= 30:
+            recent_filled_sells_30d.append(
+                {
+                    "symbol": o["symbol"],
+                    "action": o["action"],
+                    "qty": o["qty"],
+                    "qty_unit": o["qty_unit"],
+                    "fill_price": o["fill_price"],
+                    "fill_date": act_date_s,
+                    "days_ago": days_ago,
+                    "wash_sale_clear_date": (act_day + dt.timedelta(days=31)).isoformat(),
+                }
+            )
 
     # Identify core tickers that need live market data
     core_symbols = [
@@ -792,6 +1047,11 @@ def build_portfolio_analysis(
             )
     for item in enriched:
         if item.get("is_option"):
+            exp_s = item.get("option_expiry")
+            item["expired_as_of_run_date"] = bool(exp_s and exp_s < run_day.isoformat())
+            sym_orders = open_orders_by_sym.get(item["symbol"]) or []
+            if sym_orders:
+                item["open_orders"] = sym_orders
             continue
         linked = active_options_by_under.get(item["symbol"]) or []
         short_calls = sum(int(abs(o["qty"])) for o in linked if o.get("side") == "SHORT" and o.get("right") == "C")
@@ -799,6 +1059,13 @@ def build_portfolio_analysis(
             item["open_option_positions"] = linked
         item["covered_call_contracts_open"] = short_calls
         item["uncovered_lot_contracts"] = max(int(item.get("optionable_lot_contracts") or 0) - short_calls, 0)
+        sym_orders = open_orders_by_sym.get(item["symbol"]) or []
+        if sym_orders:
+            item["open_orders"] = sym_orders
+        sell_orders = [o for o in sym_orders if str(o.get("action") or "").lower().startswith("sell")]
+        item["has_open_sell_order"] = bool(sell_orders)
+        item["has_downside_stop_order"] = any(bool(o.get("is_downside_stop")) for o in sell_orders)
+        item["open_sell_qty"] = round(sum(float(o["qty"]) for o in sell_orders if o.get("qty") is not None), 4)
 
     # Fetch options flow for optionable core positions (100+ shares, non-ADR/OTC)
     if refresh_market and include_options:
@@ -928,6 +1195,7 @@ def build_portfolio_analysis(
     return {
         "run_date": run_day.isoformat(),
         "positions_source": str(positions_path),
+        "orders_source": str(resolved_orders_path) if resolved_orders_path else None,
         "account_label": parsed["account_label"],
         "csv_as_of": parsed["as_of_raw"],
         "taxable_account": taxable,
@@ -949,12 +1217,15 @@ def build_portfolio_analysis(
             "small_count": len(small_positions),
             "small_value_usd": round(sum(p["live_market_value"] for p in small_positions), 2),
             "delisted_count": len(bankrupt_or_corp),
+            "open_orders_count": len(open_orders_all),
         },
         "risk_diagnostics": {
             "concentrated_positions": concentrated,
             "top3_weight_pct": top3_weight,
             "top5_weight_pct": top5_weight,
             "conflicting_pairs": conflicts,
+            "open_orders": open_orders_all,
+            "recent_filled_sells_30d": recent_filled_sells_30d,
             "active_options": [
                 {
                     "symbol": p["symbol"],
@@ -963,6 +1234,7 @@ def build_portfolio_analysis(
                     "right": p.get("option_right"),
                     "strike": p.get("option_strike"),
                     "expiry": p.get("option_expiry"),
+                    "expired_as_of_run_date": bool(p.get("expired_as_of_run_date")),
                     "qty": p["qty"],
                     "price": p["live_price"],
                     "market_value": p["live_market_value"],
@@ -1069,6 +1341,15 @@ def render_deterministic_portfolio_markdown(analysis: dict[str, Any]) -> str:
         lines.append(
             f"- **Concentration Risk**: {conc_s}. Top 3 positions equal {rd['top3_weight_pct']:.1f}% of the account."
         )
+    if rd.get("open_orders"):
+        oo_list = rd["open_orders"]
+        stops_n = sum(1 for o in oo_list if o.get("is_downside_stop"))
+        oo_syms = ", ".join(f"{o['symbol']} ({o['price_raw']}, {o['timing']})" for o in oo_list[:10])
+        more = f" +{len(oo_list) - 10} more" if len(oo_list) > 10 else ""
+        lines.append(
+            f"- **Open Standing Orders ({len(oo_list)} total; {stops_n} downside stop(s))**: {oo_syms}{more}. "
+            "Cancel any open sell order before placing a different exit or writing covered calls on those shares."
+        )
     if tax.get("taxable"):
         lines.append(
             f"- **Year-End Tax-Loss Window ({tax['tax_year']})**: {tax['days_left_in_tax_year']} days left in "
@@ -1087,11 +1368,16 @@ def render_deterministic_portfolio_markdown(analysis: dict[str, Any]) -> str:
         avg_s = f"${p['avg_cost']:.2f}" if p.get("avg_cost") is not None else "n/a"
         g_usd = f"${p['live_gain_usd']:+,.2f}" if p.get("live_gain_usd") is not None else "n/a"
         g_pct = f"{p['live_gain_pct']:+.1f}%" if p.get("live_gain_pct") is not None else "n/a"
+        oo_note = ""
+        if p.get("open_orders"):
+            oo_parts = [f"{o['action']} {o['qty']:g} {o['price_raw']} ({o['timing']})" for o in p["open_orders"] if o.get("qty") is not None]
+            if oo_parts:
+                oo_note = " Open orders: " + "; ".join(oo_parts) + "."
         lines.append(
             f"- **{p['symbol']} ({p['preliminary_action'].replace('_', ' ')})**: "
             f"${p['live_market_value']:,.2f} ({p['live_weight_pct']:.1f}% acct), price {px_s} vs "
             f"avg cost {avg_s}, P&L {g_usd} ({g_pct}). "
-            f"Trend: {tech.get('trend', 'UNKNOWN')}; {sup}; {res}."
+            f"Trend: {tech.get('trend', 'UNKNOWN')}; {sup}; {res}.{oo_note}"
         )
     small = analysis.get("small_cleanup_groups") or {}
     lines.append("")
@@ -1111,3 +1397,7 @@ def render_deterministic_portfolio_markdown(analysis: dict[str, Any]) -> str:
 
 def default_positions_path(data_dir: Path | None = None) -> Path:
     return (data_dir or DATA_DIR) / "positions.csv"
+
+
+def default_orders_path(data_dir: Path | None = None) -> Path:
+    return (data_dir or DATA_DIR) / "orders.csv"

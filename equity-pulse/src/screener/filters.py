@@ -59,12 +59,13 @@ def passes_cooldown_filter(
     has_recent_24h_sec_filing: bool,
     cfg: UniverseConfig,
     ledger: SignalLedger | None,
+    cooldown_override: int | None = None,
 ) -> tuple[bool, str]:
-    """Enforce per-bucket cooldowns (3d / 10d / 30d) unless a new 8-K/Form 4 arrived in 24h."""
+    """Enforce per-bucket cooldowns (3d / 10d / 30d / 10d; 3d leveraged B4) unless a new 8-K/Form 4 arrived in 24h."""
     if ledger is None:
         return True, "no_ledger"
 
-    cooldown_days = cfg.cooldown_days.get(bucket, 5)
+    cooldown_days = cooldown_override if cooldown_override is not None else cfg.cooldown_days.get(bucket, 5)
     on_cooldown = ledger.is_on_cooldown(
         ticker=ticker,
         bucket=bucket,

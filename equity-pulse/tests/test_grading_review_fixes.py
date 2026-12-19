@@ -144,12 +144,13 @@ def test_gap_above_the_zone_is_recorded_and_split_out_on_the_scorecard(tmp_path:
 # ---- item 12: horizons stored per pick ---------------------------------------------------------------------------
 
 def test_new_picks_store_40_and_120_day_horizons(tmp_path: Path) -> None:
-    assert CFG.grading_horizon_days == {1: 5, 2: 40, 3: 120}
+    assert CFG.grading_horizon_days == {1: 5, 2: 40, 3: 120, 4: 40}
     led = SignalLedger(tmp_path / "h.db")
     led.record_signal(sig("B2", bucket=2), cfg=CFG)
     led.record_signal(sig("B3", bucket=3), cfg=CFG)
+    led.record_signal(sig("B4", bucket=4), cfg=CFG)
     rows = {r["ticker"]: r["horizon_days"] for r in led.list_signals()}
-    assert rows == {"B2": 40, "B3": 120}
+    assert rows == {"B2": 40, "B3": 120, "B4": 40}
 
 
 def test_bucket3_pick_closes_at_day_120(tmp_path: Path) -> None:

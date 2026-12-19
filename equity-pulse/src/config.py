@@ -36,7 +36,8 @@ class UniverseConfig:
     min_short_float_shares: float = 10_000_000.0
     baby_shelf_float_cap: float = 75_000_000.0
     dilution_lookback_days: int = 90
-    cooldown_days: dict[int, int] = field(default_factory=lambda: {1: 3, 2: 10, 3: 30})
+    cooldown_days: dict[int, int] = field(default_factory=lambda: {1: 3, 2: 10, 3: 30, 4: 10})
+    bucket_4_leveraged_cooldown_days: int = 3
     sec_filing_override_hours: int = 24
     min_reward_risk_ratio: float = 2.0
     max_candidates_per_bucket: int = 6
@@ -54,7 +55,7 @@ class UniverseConfig:
     # (min average daily dollar volume, cost per side); see universe.yaml grading.cost_tiers
     grading_cost_tiers: tuple[tuple[float, float], ...] = (
         (100_000_000.0, 0.001), (20_000_000.0, 0.002), (5_000_000.0, 0.0035), (0.0, 0.006))
-    grading_horizon_days: dict[int, int] = field(default_factory=lambda: {1: 5, 2: 40, 3: 120})
+    grading_horizon_days: dict[int, int] = field(default_factory=lambda: {1: 5, 2: 40, 3: 120, 4: 40})
     grading_benchmark: str = "IWM"
     grading_no_bar_days: int = 5
     grading_restate_max: float = 0.20
@@ -67,6 +68,29 @@ class UniverseConfig:
     llm_daily_call_cap: int = 60
     # self-check (step 10)
     selfcheck_dry_runs: int = 5
+    # Bucket 4: ETF & multi-asset rotation sleeve
+    etf_sleeve_enabled: bool = True
+    etf_min_avg_dollar_vol_20d: float = 5_000_000.0
+    etf_max_leveraged_per_side: int = 1
+    etf_universe: dict[str, list[str]] = field(default_factory=dict)
+
+    @property
+    def all_etf_tickers(self) -> list[str]:
+        seen: list[str] = []
+        for syms in self.etf_universe.values():
+            for s in syms:
+                u = str(s).upper()
+                if u not in seen and u not in self.do_not_trade:
+                    seen.append(u)
+        return seen
+
+    @property
+    def etf_category_map(self) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for cat, syms in self.etf_universe.items():
+            for s in syms:
+                out[str(s).upper()] = str(cat)
+        return out
 
 
 def load_env(project_root: Path = PROJECT_ROOT) -> None:
@@ -89,7 +113,8 @@ def load_universe_config(config_path: Path = CONFIG_PATH) -> UniverseConfig:
     judging = raw.get("judging", {})
     llm = raw.get("llm", {})
     selfcheck = raw.get("selfcheck", {})
-    horizon_raw = grading.get("horizon_days", {1: 5, 2: 40, 3: 120})
+    etf_cfg = raw.get("etf_sleeve", {})
+    horizon_raw = grading.get("horizon_days", {1: 5, 2: 40, 3: 120, 4: 40})
     tiers_raw = grading.get("cost_tiers")
     cost_tiers = (
         tuple((float(t[0]), float(t[1])) for t in tiers_raw) if tiers_raw else UniverseConfig.grading_cost_tiers
@@ -110,7 +135,9 @@ def load_universe_config(config_path: Path = CONFIG_PATH) -> UniverseConfig:
             1: int(cd.get("bucket_1", 3)),
             2: int(cd.get("bucket_2", 10)),
             3: int(cd.get("bucket_3", 30)),
+            4: int(cd.get("bucket_4", 10)),
         },
+        bucket_4_leveraged_cooldown_days=int(cd.get("bucket_4_leveraged", 3)),
         sec_filing_override_hours=int(cd.get("sec_filing_override_hours", 24)),
         min_reward_risk_ratio=float(val.get("min_reward_risk_ratio", 2.0)),
         max_candidates_per_bucket=int(val.get("max_candidates_per_bucket", 6)),
@@ -136,6 +163,13 @@ def load_universe_config(config_path: Path = CONFIG_PATH) -> UniverseConfig:
         llm_daily_cost_cap_usd=float(os.environ.get("EP_LLM_COST_CAP_USD") or llm.get("daily_cost_cap_usd", 25.00)),
         llm_daily_call_cap=int(os.environ.get("EP_LLM_CALL_CAP") or llm.get("daily_call_cap", 60)),
         selfcheck_dry_runs=int(selfcheck.get("dry_runs", 5)),
+        etf_sleeve_enabled=bool(etf_cfg.get("enabled", True)),
+        etf_min_avg_dollar_vol_20d=float(etf_cfg.get("min_avg_dollar_vol_20d", 5_000_000)),
+        etf_max_leveraged_per_side=int(etf_cfg.get("max_leveraged_per_side", 1)),
+        etf_universe={
+            str(cat): [str(s).upper() for s in (syms or [])]
+            for cat, syms in (etf_cfg.get("universe") or {}).items()
+        },
     )
 
 

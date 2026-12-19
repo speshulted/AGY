@@ -33,7 +33,7 @@ smoke = bool(args.get("smoke", False))
 smoke_args = ["--smoke"] if smoke else []
 tickers_args = ["--tickers", str(args["tickers"])] if args.get("tickers") else []
 dry_run_args = ["--dry-run"] if args.get("dry_run_notify", False) else []
-max_writeups = int(args.get("max_writeups") or 18)
+max_writeups = int(args.get("max_writeups") or 24)
 analyst_concurrency = int(args.get("analyst_concurrency") or 6)
 MODEL_LABEL = "antigravity-workflow"
 
@@ -47,6 +47,7 @@ data_dir = Path(os.environ.get("EP_DATA_DIR") or repo_root / "data")
 reports_dir = Path(os.environ.get("EP_REPORTS_DIR") or repo_root / "reports")
 candidates_path = data_dir / f"candidates_{run_date}.json"
 portfolio_csv = Path(args["positions_csv"]) if args.get("positions_csv") else (data_dir / "positions.csv")
+orders_csv = Path(args["orders_csv"]) if args.get("orders_csv") else (data_dir / "orders.csv")
 portfolio_json = data_dir / f"portfolio_{run_date}.json"
 report_path = reports_dir / f"{run_date}.md"
 work_dir = data_dir / "work" / run_date
@@ -54,7 +55,7 @@ work_dir.mkdir(parents=True, exist_ok=True)
 specs = repo_root / ".agents" / "agents"
 rules = repo_root / ".agents" / "AGENTS.md"
 forensics_skill = repo_root / ".agents" / "skills" / "sec-forensics" / "SKILL.md"
-HORIZON = {1: "1-5d", 2: "2-8w", 3: "1-6m+"}
+HORIZON = {1: "1-5d", 2: "2-8w", 3: "1-6m+", 4: "2-8w"}
 
 
 async def run_cli(cli_args: list, label: str, check: bool = True) -> tuple:
@@ -98,7 +99,7 @@ async def log_run(outcome: str, **kw) -> None:
 
 
 def plain_page(summary: str, payload=None, open_check: str | None = None, portfolio_md: str | None = None,
-               assessment_md: str | None = None) -> str:
+               assessment_md: str | None = None, reminders_md: str | None = None) -> str:
     """A brief with no cards (feed outage or empty screen) that still carries every mandatory section."""
     acc = (payload or {}).get("previous_day_accuracy") or {}
     prior = acc.get("plain_english_summary") or "No prior-day recommendations were recorded."
@@ -113,6 +114,8 @@ def plain_page(summary: str, payload=None, open_check: str | None = None, portfo
         parts.append("## Portfolio Action Plan\n" + portfolio_md.strip() + "\n")
     if assessment_md:
         parts.append("## Performance Assessment\n" + assessment_md.strip() + "\n")
+    if reminders_md:
+        parts.append("## Scheduled Reminders\n" + reminders_md.strip() + "\n")
     parts += ["## Investing Recommendations (Long)\nNo Investing (Long) setups today.\n",
               "## Short Recommendations\nNo Short setups today.\n"]
     return "\n".join(parts)
@@ -184,18 +187,34 @@ await run_cli(["record-shadow", "--candidates", candidates_path, "--date", run_d
 portfolio_fallback_md = work_dir / "portfolio_fallback.md"
 has_portfolio = False
 if portfolio_csv.exists():
+    port_cmd = [
+        "analyze-portfolio", "--date", run_date, "--positions", portfolio_csv, "--candidates", candidates_path,
+        "--output", portfolio_json, "--write-markdown", portfolio_fallback_md,
+    ]
+    if orders_csv.exists():
+        port_cmd += ["--orders", orders_csv]
     rc_p, _, err_p = await run_cli(
-        ["analyze-portfolio", "--date", run_date, "--positions", portfolio_csv, "--candidates", candidates_path,
-         "--output", portfolio_json, "--write-markdown", portfolio_fallback_md],
-        "Analyze current portfolio holdings (live prices, options, tax & risk diagnostics)", check=False)
+        port_cmd,
+        "Analyze current portfolio holdings (live prices, open orders, options, tax & risk diagnostics)", check=False)
     has_portfolio = rc_p == 0 and portfolio_json.exists()
     if not has_portfolio:
         log(f"warning: portfolio analysis failed: {err_p[-300:]}")
 else:
     log(f"No portfolio file at {portfolio_csv}; skipping Portfolio Action Plan")
 
+reminders_file = work_dir / "scheduled_reminders.md"
+reminders_text = None
+rem_cmd = ["reminders", "check-due", "--date", run_date, "--out-md", reminders_file, "--mark-triggered"]
+if has_portfolio:
+    rem_cmd += ["--portfolio", portfolio_json]
+rc_rem, rem_out, _ = await run_cli(rem_cmd, "Check due scheduled reminders", check=False)
+rem_res = json_tail(rem_out) if rc_rem == 0 else None
+if rem_res and rem_res.get("due_count") and reminders_file.exists():
+    reminders_text = reminders_file.read_text(encoding="utf-8").strip()
+    log("Scheduled reminders triggered:", [r.get("id") for r in (rem_res.get("due") or [])])
+
 payload = json.loads(candidates_path.read_text(encoding="utf-8"))
-cands = [c for k in ("bucket_1", "bucket_2", "bucket_3") for c in (payload.get("buckets", {}).get(k) or [])]
+cands = [c for k in ("bucket_1", "bucket_2", "bucket_3", "bucket_4") for c in (payload.get("buckets", {}).get(k) or [])]
 log("Stage 1 candidate counts:", {k: len(v or []) for k, v in payload.get("buckets", {}).items()})
 order = sorted(cands, key=lambda c: -float(c.get("score") or 0.0))  # strongest first, across buckets
 written, over = order[:max_writeups], order[max_writeups:]
@@ -211,11 +230,18 @@ sem = asyncio.Semaphore(analyst_concurrency)
 
 def analyst_prompt(c: dict) -> str:
     b = int(c["bucket"])
-    spec = specs / ("forensic-fundamental-analyst.md" if b == 3 else "catalyst-swing-analyst.md")
+    if b == 4:
+        spec = specs / "etf-macro-analyst.md"
+    elif b == 3:
+        spec = specs / "forensic-fundamental-analyst.md"
+    else:
+        spec = specs / "catalyst-swing-analyst.md"
+    hz = c.get("horizon") or HORIZON[b]
     one = {"run_date": payload.get("run_date"), "macro": payload.get("macro"), "buckets": {f"bucket_{b}": [c]}}
+    extra_skill = f", plus `{forensics_skill}`" if b != 4 else ""
     return (
-        f"Follow the role spec in `{spec}` exactly (read it first), plus `{forensics_skill}` and the standing rules in "
-        f"`{rules}`. Research ONE candidate: {c['ticker']} ({c['direction']}, Bucket {b}, {HORIZON[b]}).\n"
+        f"Follow the role spec in `{spec}` exactly (read it first){extra_skill} and the standing rules in "
+        f"`{rules}`. Research ONE candidate: {c['ticker']} ({c['direction']}, Bucket {b}, {hz}).\n"
         "Do not edit any file. Return, via finish, your `#### Evidence — TICKER` section followed by the card "
         "(or the `DROPPED: TICKER — reason` line), in the exact output format of the spec.\n\n"
         "# candidates JSON\n```json\n" + json.dumps(one, indent=2, default=str) + "\n```\n"
@@ -264,7 +290,7 @@ async def portfolio_review():
         "macro": payload.get("macro"),
         "portfolio": {
             k: port_data[k]
-            for k in ("account_label", "csv_as_of", "taxable_account", "core_min_usd", "summary",
+            for k in ("account_label", "csv_as_of", "orders_source", "taxable_account", "core_min_usd", "summary",
                       "risk_diagnostics", "core_positions", "small_cleanup_groups")
             if k in port_data
         },
@@ -293,14 +319,14 @@ if not written:
     )
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(plain_page("No stocks passed today's screen, so there are no new research ideas today.",
-                                      payload, check_text, port_text, assessment_text), encoding="utf-8")
+                                      payload, check_text, port_text, assessment_text, reminders_text), encoding="utf-8")
     await run_cli(["validate-report", "--report", report_path, "--candidates", candidates_path], "Validate empty brief")
     await run_cli(["render-html", "--report", report_path, "--candidates", candidates_path, *portfolio_html_args],
                   "Render HTML dashboard")
     await run_cli(["mark-closes-reported", "--candidates", candidates_path, "--date", run_date],
                   "Mark reported closes", check=False)
     await log_run("screen_empty", universe=universe_n, with_bars=with_bars_n, candidates=0, grade_failed=grade_failed)
-    await run_cli(["notify", "--report", report_path, *dry_run_args], "Dispatch daily mobile digest")
+    await run_cli(["notify", "--report", report_path, *portfolio_html_args, *dry_run_args], "Dispatch daily mobile digest")
     log(f"Daily scan complete (screen empty): {report_path}")
 else:
     tasks_stage2 = [*written, "__OPEN_PICKS__", "__PORTFOLIO__"]
@@ -340,7 +366,12 @@ else:
     parts = ["# Analyst write-ups\n\nOne per candidate: the analyst's evidence notes, then its draft card "
              "(or its reason for dropping the candidate).\n"]
     for c, t in good:
-        who = "Forensic Fundamental Analyst" if int(c["bucket"]) == 3 else "Catalyst & Swing Analyst"
+        b_i = int(c["bucket"])
+        who = (
+            "ETF & Multi-Asset Analyst"
+            if b_i == 4
+            else ("Forensic Fundamental Analyst" if b_i == 3 else "Catalyst & Swing Analyst")
+        )
         parts.append(f"\n## {c['ticker']} ({c['direction']}, Bucket {c['bucket']}) — {who}\n{t}\n")
     writeups = "".join(parts)
     (work_dir / "analyst_writeups.md").write_text(writeups, encoding="utf-8")
@@ -364,6 +395,8 @@ else:
             rep_args += ["--portfolio-file", portfolio_file]
         if assessment_text:
             rep_args += ["--assessment-file", assessment_file]
+        if reminders_text:
+            rep_args += ["--reminders-file", reminders_file]
         _, notes_out, _ = await run_cli(rep_args, "Repair report (code-written levels, figure check, per-card cut)")
         notes = json_tail(notes_out) or {}
         if notes.get("dropped"):
@@ -449,7 +482,7 @@ else:
                   candidates=len(cands), cards=cards,
                   calls=len(written) + 1 + (1 if open_picks else 0) + (1 if has_portfolio else 0),
                   critic_skipped=critic_skipped, grade_failed=grade_failed)
-    await run_cli(["notify", "--report", report_path, *dry_run_args], "Dispatch daily mobile digest")
+    await run_cli(["notify", "--report", report_path, *portfolio_html_args, *dry_run_args], "Dispatch daily mobile digest")
     _, chk, _ = await run_cli(["selfcheck"], "Pipeline self-check", check=False)
     log("Self-check:\n" + chk)
     log(f"Daily scan complete: {report_path} ({cards} cards)")

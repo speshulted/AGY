@@ -41,7 +41,7 @@ Strictly **research-only** daily US equity screening, multi-agent filing synthes
 
 - **Portfolio Action Plan (Optional)**: Save a brokerage positions CSV to `data/positions.csv`. Run `python -m src.cli analyze-portfolio` to refresh core holdings (`$1,000+`), chart levels, options flow, conflicting-hedge checks, volatility-decay alerts, and taxable-account wash-sale windows. When `data/positions.csv` exists, `workflows/daily_scan.py` automatically runs `portfolio-analyst` and embeds `## Portfolio Action Plan` in the daily brief and HTML dashboard (`GOOG` stays blocked from the new-idea screen while reviewed in the portfolio section).
 - **Antigravity Workflow**: Run `workflows/daily_scan.py` via `run_workflow` to execute Stage 1 (grade, ingest with feed-outage check, screen, enrich, shadow baseline), Stage 2 (one `catalyst-swing-analyst` / `forensic-fundamental-analyst` pass per candidate in screen-score order, plus the `open-picks-checker` news check), and Stage 3 (`risk-critic` + `repair-report` + `validate-report` + ledger recording + HTML + run log + mobile push). See [docs/INTEGRATION_2026-12-10.md](docs/INTEGRATION_2026-12-10.md) for the improvements ported from the colleague fork.
-- **Schedule (07:30 ET Weekdays)**:
+- **Schedule (08:00 ET Weekdays + Covered Call Alerts at 10:15 AM & 2:15 PM ET)**:
   - Windows Task Scheduler: `.\scripts\install_schedule.ps1` (pass `-DryRun` to preview)
   - Unix / WSL cron: `./scripts/install_schedule.sh`
-  - Antigravity Automations: Use `/automation` with cron `30 7 * * 1-5` (`America/New_York`).
+  - Antigravity Automations: Use `/automation` with cron `0 8 * * 1-5` (`America/New_York`) for `workflows/daily_scan.py`, and `15 10,14 * * 1-5` (`America/New_York`) for `python -m src.cli check-covered-calls --save-portfolio`.

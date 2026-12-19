@@ -23,6 +23,12 @@ def configure_system_tls(bundle_path: Path | None = None, force_refresh: bool = 
         return None
 
     target = bundle_path or (DATA_DIR / ".system_ca_bundle.pem")
+    if not force_refresh and target.exists() and target.stat().st_size > 0:
+        bundle_str = str(target)
+        os.environ["REQUESTS_CA_BUNDLE"] = bundle_str
+        os.environ["SSL_CERT_FILE"] = bundle_str
+        os.environ["CURL_CA_BUNDLE"] = bundle_str
+        return bundle_str
     target.parent.mkdir(parents=True, exist_ok=True)
 
     pem_blocks: list[str] = []
@@ -51,7 +57,9 @@ def configure_system_tls(bundle_path: Path | None = None, force_refresh: bool = 
     if not pem_blocks:
         return None
 
-    target.write_text("\n".join(pem_blocks), encoding="utf-8")
+    payload = "\n".join(pem_blocks)
+    if force_refresh or not target.exists() or target.read_text(encoding="utf-8", errors="ignore") != payload:
+        target.write_text(payload, encoding="utf-8")
     bundle_str = str(target)
     os.environ["REQUESTS_CA_BUNDLE"] = bundle_str
     os.environ["SSL_CERT_FILE"] = bundle_str

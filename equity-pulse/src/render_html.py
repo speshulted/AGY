@@ -91,7 +91,7 @@ def _parse_cards_from_report(
     # Keyed by bucket too: one ticker can sit in two buckets with different levels, options expiry and blueprint.
     cand_lookup: dict[tuple[str, str, int], dict[str, Any]] = {}
     if candidates_payload:
-        for b_num, bkey in ((1, "bucket_1"), (2, "bucket_2"), (3, "bucket_3")):
+        for b_num, bkey in ((1, "bucket_1"), (2, "bucket_2"), (3, "bucket_3"), (4, "bucket_4")):
             for item in candidates_payload.get("buckets", {}).get(bkey, []):
                 cand_lookup[(str(item["ticker"]).upper(), str(item["direction"]).upper(), b_num)] = item
 
@@ -129,7 +129,7 @@ def _parse_cards_from_report(
         else:
             rr = (entry_mid - target_p) / max(stop_p - entry_mid, 0.01)
 
-        horizon_m = re.search(r"Bucket\s+[123]\s*\(([^)]+)\)", block)
+        horizon_m = re.search(r"Bucket\s+[1234]\s*\(([^)]+)\)", block)
         horizon = horizon_m.group(1) if horizon_m else truth.get("horizon", "")
 
         plain = _extract_bullet(block, "Plain-English Takeaway")
@@ -375,6 +375,19 @@ def _portfolio_panel_html(report_text: str, portfolio_payload: dict[str, Any] | 
                 for o in opts
             )
             alerts.append(f"<strong>Active Options ({len(opts)}):</strong> {_esc(opt_txt)}.")
+        open_ords = rd.get("open_orders") or []
+        if open_ords:
+            stops_n = sum(1 for o in open_ords if o.get("is_downside_stop"))
+            ord_txt = "; ".join(
+                f"{o['symbol']} {o['action']} {o['qty']:g} {o['price_raw']} ({o['timing']})"
+                for o in open_ords[:12]
+                if o.get("qty") is not None
+            )
+            more_ord = f" (+{len(open_ords) - 12} more)" if len(open_ords) > 12 else ""
+            alerts.append(
+                f"<strong>Open Standing Orders ({len(open_ords)}; {stops_n} downside stop(s)):</strong> "
+                f"{_esc(ord_txt)}{_esc(more_ord)}."
+            )
         if tax.get("taxable"):
             alerts.append(
                 f"<strong>Taxable Account Window:</strong> Wait until after {_esc(tax.get('wash_sale_clear_date', ''))} "
@@ -605,7 +618,12 @@ def _render_card_html(c: dict[str, Any]) -> str:
     """
 
 
-BUCKET_LABELS = {"bucket_1": "Bucket 1 · 1-5d", "bucket_2": "Bucket 2 · 2-8w", "bucket_3": "Bucket 3 · 1-6m+"}
+BUCKET_LABELS = {
+    "bucket_1": "Bucket 1 · 1-5d",
+    "bucket_2": "Bucket 2 · 2-8w",
+    "bucket_3": "Bucket 3 · 1-6m+",
+    "bucket_4": "Bucket 4 · ETF & Multi-Asset",
+}
 
 
 def _pct(x: float | None, signed: bool = True) -> str:
@@ -649,7 +667,7 @@ def _scorecard_html(scorecard: dict[str, Any] | None) -> str:
     if not scorecard:
         return '<p class="muted">The scorecard fills in as picks close. None have yet.</p>'
     rows: list[str] = []
-    for key in ("bucket_1", "bucket_2", "bucket_3"):
+    for key in ("bucket_1", "bucket_2", "bucket_3", "bucket_4"):
         b = scorecard.get("buckets", {}).get(key)
         if not b:
             continue
@@ -1029,6 +1047,7 @@ def render_report_html(
       {prev_table_html}
     </section>
     {_md_section_html(report_text, "Prior-Day Recommendation Accuracy Review", "Since the last brief: what closed, and lessons")}
+    {_md_section_html(report_text, "Scheduled Reminders", "Scheduled Reminders (Action Due Today)")}
     {_md_section_html(report_text, "Performance Assessment", "Performance Assessment (Scheduled Milestone)")}
     {_md_section_html(report_text, "Open Picks Check", "Open picks: news check (flags only; grades are unchanged)")}
     {_md_section_html(report_text, "Rejected / Filtered Candidates", "Rejected / filtered candidates")}

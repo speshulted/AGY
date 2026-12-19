@@ -81,11 +81,16 @@ The normal path is `workflows/daily_scan.py` through `run_workflow`; it calls th
    python -m src.cli mark-closes-reported --candidates data/candidates_YYYY-MM-DD.json --date YYYY-MM-DD
    python -m src.cli log-run --date YYYY-MM-DD --outcome brief --cards N --candidates-count M
    ```
-6. **Dispatch the mobile digest**:
+6. **Dispatch the mobile digest** (includes ready covered-call alerts when `--portfolio` is passed):
    ```bash
-   python -m src.cli notify --report reports/YYYY-MM-DD.md [--dry-run]
+   python -m src.cli notify --report reports/YYYY-MM-DD.md [--portfolio data/portfolio_YYYY-MM-DD.json] [--dry-run]
    ```
-7. **Self-check (read-only)**:
+7. **Check live covered-call timing during regular market hours** (deduplicated per day):
+   ```bash
+   python -m src.cli check-covered-calls [--positions data/positions.csv] [--require-pre-earnings] [--require-above-cost] [--save-portfolio] [--dry-run]
+   ```
+   Refreshes live stock prices and 20–55 DTE call chains for every uncovered 100+ share holding and dispatches alerts only when timing is `ADVANTAGEOUS_NOW` (liquid, non-crossed quotes, upper 20-day range, adequate yield, and clear of year-end tax-harvest hold-offs).
+8. **Self-check (read-only)**:
    ```bash
    python -m src.cli selfcheck
    ```

@@ -22,7 +22,7 @@ from typing import Any
 # Largest move a target may need, as a share of price, by bucket horizon (1-5d, 2-8w, 1-6m+). Model estimate --
 # 2026-12-10: roughly 3-4 typical small-cap ATR moves for 1-5 days, and historical upper deciles for 2-8 week and
 # 1-6 month swings; not fitted on our own fills.
-MAX_TARGET_MOVE = {1: 0.20, 2: 0.35, 3: 0.60}
+MAX_TARGET_MOVE = {1: 0.20, 2: 0.35, 3: 0.60, 4: 0.30}
 MAX_RISK_PCT = 0.15
 MIN_SHORT_TARGET_PCT = 0.10  # a short target below 10% of the price is a floored, meaningless level
 

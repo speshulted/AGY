@@ -334,6 +334,7 @@ def build_performance_assessment(
             "bucket_1": _cohort_stats([x for x in closed if x["bucket"] == 1]),
             "bucket_2": _cohort_stats([x for x in closed if x["bucket"] == 2]),
             "bucket_3": _cohort_stats([x for x in closed if x["bucket"] == 3]),
+            "bucket_4": _cohort_stats([x for x in closed if x["bucket"] == 4]),
             "legacy": _cohort_stats(legacy_closed),
             "post_integration": _cohort_stats(post_closed),
         },
@@ -451,7 +452,7 @@ def render_assessment_markdown(data: dict[str, Any], standalone: bool = False) -
 
     lines.append("")
     lines.append("**Bucket Scorecard Readings (Closed Picks)**")
-    for b_idx, bk in ((1, "bucket_1"), (2, "bucket_2"), (3, "bucket_3")):
+    for b_idx, bk in ((1, "bucket_1"), (2, "bucket_2"), (3, "bucket_3"), (4, "bucket_4")):
         bs = cl[bk]
         sb = (data.get("scorecard_buckets") or {}).get(bk) or {}
         lines.append(

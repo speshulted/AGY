@@ -25,12 +25,14 @@ from src.config import PROJECT_ROOT
 PROMPT_FILES = (
     ".agents/agents/catalyst-swing-analyst.md",
     ".agents/agents/forensic-fundamental-analyst.md",
+    ".agents/agents/etf-macro-analyst.md",
     ".agents/agents/risk-critic.md",
     "workflows/daily_scan.py",
 )
 ROLE_PROMPTS = {
     "catalyst": ".agents/agents/catalyst-swing-analyst.md",
     "forensic": ".agents/agents/forensic-fundamental-analyst.md",
+    "etf": ".agents/agents/etf-macro-analyst.md",
     "critic": ".agents/agents/risk-critic.md",
 }
 # Whole files: the screen and the data it scores on (an ingest fix such as runway cash changes which picks fire).

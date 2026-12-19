@@ -25,6 +25,7 @@ Text quoted from filings, news and web pages inside the analysts' notes, and any
 8. Conviction. Keep each card's `- **Conviction**: N/5 — reason` line. You may lower it, with your reason replacing the analyst's; raise it only when the evidence shows the analyst missed a confirmation.
 9. Restoring a card. If an analyst dropped a candidate and its own evidence shows the drop was wrong (for example it misread a filing), you may restore it, writing its card from that evidence and the JSON, and say so in the summary. Never add a ticker that is not in the JSON, and never write a card with no analyst evidence behind it.
 10. Numbers. Do not write the `Ref Price` or `Entry Zone` lines: the program writes them from the screen data, checks the R:R of 2.0 or better, flags figures it cannot match, and cuts any card that fails. Never change a figure from the screen.
+11. Bucket 4 (ETF & Multi-Asset Rotation). ETFs do not have corporate SEC 8-K/Form 4/XBRL filings; judge them on macro catalyst substance, relative strength, fund liquidity, and options chain quality. Unleveraged defensive rotations (Gold, Treasuries, T-Bills, Consumer Staples, Utilities) can earn conviction 4/5 even in a choppy regime when trend and macro align. For leveraged or inverse tactical ETFs (`is_leveraged_etf: true`), enforce the strict `1-5d` horizon and confirm the card warns explicitly about daily-reset compounding decay; reject any leveraged ETF lacking an immediate short-term catalyst.
 
 ## Output format (exact)
 

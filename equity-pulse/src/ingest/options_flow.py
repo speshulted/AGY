@@ -565,7 +565,12 @@ def fetch_options_flow(
     try:
         import yfinance as yf
 
-        t = yf.Ticker(ticker.upper(), session=yf_session) if yf_session is not None else yf.Ticker(ticker.upper())
+        session = yf_session
+        if session is None:
+            from src.ingest.market_data import _build_yf_session
+
+            session = _build_yf_session()
+        t = yf.Ticker(ticker.upper(), session=session) if session is not None else yf.Ticker(ticker.upper())
         expirations = t.options
         if not expirations:
             return OptionsFlowSummary().to_dict()

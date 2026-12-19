@@ -11,9 +11,9 @@ from typing import Any
 from src.config import UniverseConfig, load_universe_config
 from src.ledger.store import signal_context
 
-# Matches structured ticker card headers like: ### [LONG] NVDA — Bucket 1 (1-5d)
+# Matches structured ticker card headers like: ### [LONG] NVDA — Bucket 1 (1-5d) or Bucket 4 (2-8w)
 CARD_HEADER_RE = re.compile(
-    r"^###\s+\[(LONG|SHORT)\]\s+([A-Z0-9.\-]+)\s+[—\-]+\s+Bucket\s+([123])",
+    r"^###\s+\[(LONG|SHORT)\]\s+([A-Z0-9.\-]+)\s+[—\-]+\s+Bucket\s+([1234])",
     re.MULTILINE,
 )
 
@@ -89,7 +89,7 @@ def validate_report_text(
     # Build lookup of candidate truth by (ticker, direction, bucket) and by ticker
     cand_by_key: dict[tuple[str, str, int], dict[str, Any]] = {}
     cand_by_ticker: dict[str, dict[str, Any]] = {}
-    for bucket_key in ("bucket_1", "bucket_2", "bucket_3"):
+    for bucket_key in ("bucket_1", "bucket_2", "bucket_3", "bucket_4"):
         for item in candidates_payload.get("buckets", {}).get(bucket_key, []):
             t = str(item["ticker"]).upper()
             d = str(item["direction"]).upper()
@@ -225,6 +225,7 @@ def _check_card(block: str, ticker: str, direction: str, bucket: int, config: Un
                             "critic_warnings": "; ".join(truth.get("warnings", [])),
                             "conviction": conviction,
                             "conviction_reason": conviction_reason,
+                            "horizon_days": truth.get("horizon_days"),
                             # 0 when the card is the analyst's own, published without the critic's review
                             "critic_reviewed": 0 if NOT_REVIEWED_RE.search(block) else 1,
                             **context,
@@ -472,7 +473,7 @@ def _card_spans(text: str) -> list[tuple[int, int, re.Match[str]]]:
 def _lookup(payload: dict[str, Any]) -> tuple[dict[tuple[str, str, int], dict[str, Any]], dict[str, dict[str, Any]]]:
     by_key: dict[tuple[str, str, int], dict[str, Any]] = {}
     by_ticker: dict[str, dict[str, Any]] = {}
-    for bucket_key in ("bucket_1", "bucket_2", "bucket_3"):
+    for bucket_key in ("bucket_1", "bucket_2", "bucket_3", "bucket_4"):
         for item in (payload.get("buckets") or {}).get(bucket_key, []) or []:
             t, d, b = str(item["ticker"]).upper(), str(item["direction"]).upper(), int(item["bucket"])
             by_key[(t, d, b)] = item

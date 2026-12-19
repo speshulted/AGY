@@ -403,7 +403,7 @@ def _ddl(sig_t: str, grade_t: str) -> str:
         run_date TEXT NOT NULL,
         ticker TEXT NOT NULL,
         direction TEXT NOT NULL CHECK(direction IN ('LONG', 'SHORT')),
-        bucket INTEGER NOT NULL CHECK(bucket IN (1, 2, 3)),
+        bucket INTEGER NOT NULL CHECK(bucket IN (1, 2, 3, 4)),
         market_cap REAL,
         ref_price REAL NOT NULL,
         entry_low REAL NOT NULL,
@@ -427,7 +427,8 @@ def _ddl(sig_t: str, grade_t: str) -> str:
         industry TEXT,
         regime TEXT,
         avg_dollar_volume REAL,
-        horizon_days INTEGER
+        horizon_days INTEGER,
+        critic_reviewed INTEGER
     );
 
     CREATE INDEX IF NOT EXISTS idx_{sig_t}_ticker_bucket_date ON {sig_t}(ticker, bucket, run_date);
@@ -523,6 +524,10 @@ _TRIGGER_PATTERNS: list[tuple[str, str]] = [
     ("negative_8k", "Negative 8-K"),
     ("negative_8k", "Earnings 8-K with gap down"),
     ("failed_earnings", "Failed earnings reaction"),
+    ("etf_defensive", "Defensive Rotation"),
+    ("etf_leveraged", "Tactical leveraged/inverse ETF"),
+    ("etf_rotation", "ETF Rotation"),
+    ("etf_breakdown", "ETF Breakdown"),
     ("breakout_55d", "55d breakout"),
     ("breakout_20d", "20d breakout"),
     ("breakdown", "Breakdown below"),
@@ -632,6 +637,44 @@ class SignalLedger:
         finally:
             conn.close()
 
+    def _relax_bucket_check(self, sig_t: str, grade_t: str) -> None:
+        """One-time rebuild of a signals table whose CHECK constraint only allows buckets (1, 2, 3) so Bucket 4
+        (ETF & Multi-Asset Rotation) can be recorded without losing any existing rows, ids, or columns."""
+        conn = sqlite3.connect(self.db_path, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (sig_t,)
+            ).fetchone()
+            sql_text = (row["sql"] if row else "") or ""
+            if "CHECK(bucket IN (1, 2, 3))" not in sql_text:
+                return
+            info = conn.execute(f"PRAGMA table_info({sig_t})").fetchall()
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                tmp = f"{sig_t}__rebuild_b4"
+                conn.execute(f"DROP TABLE IF EXISTS {tmp}")
+                ddl = _ddl(sig_t, grade_t)
+                create_sig = ddl[: ddl.index(");") + 2].replace(f"IF NOT EXISTS {sig_t} (", f"{tmp} (")
+                conn.execute(create_sig)
+                new_cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({tmp})").fetchall()}
+                keep = [r["name"] for r in info if r["name"] in new_cols]
+                cols = ", ".join(keep)
+                conn.execute(f"INSERT INTO {tmp} ({cols}) SELECT {cols} FROM {sig_t}")
+                before = conn.execute(f"SELECT COUNT(*) FROM {sig_t}").fetchone()[0]
+                after = conn.execute(f"SELECT COUNT(*) FROM {tmp}").fetchone()[0]
+                if before != after:
+                    raise sqlite3.DatabaseError(f"{sig_t} bucket-4 rebuild copied {after} of {before} rows")
+                conn.execute(f"DROP TABLE {sig_t}")
+                conn.execute(f"ALTER TABLE {tmp} RENAME TO {sig_t}")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
+
     def _init_schema(self) -> None:
         with self._connect() as conn:
             # user_version 2 = the horizon backfill below has run (a fresh database needs none: it starts empty)
@@ -643,6 +686,7 @@ class SignalLedger:
                 conn.executescript(_ddl(sig_t, grade_t))
                 conn.commit()
                 self._relax_conviction(sig_t, grade_t)
+                self._relax_bucket_check(sig_t, grade_t)
                 # The rebuild drops the table's indexes: re-create them (IF NOT EXISTS makes this a no-op otherwise)
                 conn.executescript(_ddl(sig_t, grade_t))
                 # Non-destructive migrations for databases made by an earlier schema
@@ -757,7 +801,7 @@ class SignalLedger:
     ) -> int:
         """Write every screen candidate (all buckets, both directions) to the shadow tables."""
         added = 0
-        for bucket_key in ("bucket_1", "bucket_2", "bucket_3"):
+        for bucket_key in ("bucket_1", "bucket_2", "bucket_3", "bucket_4"):
             for c in candidates_payload.get("buckets", {}).get(bucket_key, []):
                 if self.has_open_shadow(c["ticker"], c["direction"], int(c["bucket"])):
                     continue
@@ -1249,7 +1293,7 @@ class SignalLedger:
         all_rows = self._all_rows(False)
 
         by_bucket: dict[str, dict[str, Any]] = {}
-        for bucket in (1, 2, 3):
+        for bucket in (1, 2, 3, 4):
             b_closed = [r for r in closed if int(r["bucket"]) == bucket]
             graded = [r for r in b_closed if r["verdict"] in ("BEAT", "LAGGED") and r["excess_after_cost"] is not None]
             excesses = [float(r["excess_after_cost"]) for r in graded]
@@ -1395,7 +1439,7 @@ class SignalLedger:
             ).fetchall()
 
         by_bucket: dict[str, dict[str, Any]] = {}
-        for bucket in (1, 2, 3):
+        for bucket in (1, 2, 3, 4):
             all_rows = [r for r in rows if int(r["bucket"]) == bucket]
             b_rows = [r for r in all_rows if not _suspect_prices(r)]
             closed = [r for r in b_rows if r["outcome_status"] in {"HIT_TARGET", "STOPPED_OUT", "TIME_EXPIRED"}]
