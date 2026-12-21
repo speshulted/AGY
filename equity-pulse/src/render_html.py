@@ -888,12 +888,26 @@ def _status_html(ctx: dict[str, Any]) -> str:
     return f'<div class="status-strip"><div>{_esc(status.get("line", ""))}</div><div class="muted">{days}</div></div>'
 
 
+def _tos_exports_html(tos_exports: dict[str, str] | None) -> str:
+    if not tos_exports:
+        return ""
+    chips: list[str] = []
+    if tos_exports.get("watchlist"):
+        chips.append(f'<a class="tos-chip" href="{_esc(tos_exports["watchlist"])}" download>Watchlist (.csv)</a>')
+    if tos_exports.get("thinkscript"):
+        chips.append(f'<a class="tos-chip" href="{_esc(tos_exports["thinkscript"])}" download>Chart Levels (.ts)</a>')
+    if not chips:
+        return ""
+    return '<div class="tos-strip" aria-label="thinkorswim exports"><span class="tos-lbl">thinkorswim:</span>' + "".join(chips) + "</div>"
+
+
 def render_report_html(
     report_text: str,
     candidates_payload: dict[str, Any] | None = None,
     available_dates: list[str] | None = None,
     ctx: dict[str, Any] | None = None,
     portfolio_payload: dict[str, Any] | None = None,
+    tos_exports: dict[str, str] | None = None,
 ) -> str:
     """Render a daily Markdown report + candidates JSON into a standalone graphic HTML dashboard.
 
@@ -979,6 +993,7 @@ def render_report_html(
     )
 
     date_links = _date_nav_html(run_date, available_dates or [])
+    tos_strip = "" if ctx.get("only_banner") else _tos_exports_html(tos_exports)
 
     long_html = (
         "".join(_render_card_html(c) for c in long_cards)
@@ -1109,6 +1124,13 @@ def render_report_html(
     .date-pick {{ min-width: 0; flex: 0 1 auto; font-family: inherit; }}
     .date-step.off {{ display: none; }}
     .date-step.latest {{ border-color: var(--accent); }}
+    .tos-strip {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }}
+    .tos-lbl {{ color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.05em; font-weight: 700; }}
+    .tos-chip {{
+      text-decoration: none; color: #7dd3fc; background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.35);
+      padding: 4px 10px; border-radius: 8px; font-size: 0.8rem; font-weight: 600;
+    }}
+    .tos-chip:hover {{ background: rgba(56, 189, 248, 0.2); color: #f8fafc; }}
 
     .kpi-row {{
       display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 14px; margin-bottom: 22px;
@@ -1270,6 +1292,7 @@ def render_report_html(
         <h1>{_esc(_friendly_date(run_date))}</h1>
         <div class="subtitle">Equity Pulse brief · research only</div>
         {date_links}
+        {tos_strip}
       </div>
       {"" if ctx.get("only_banner") else f'<span class="mood-pill {mood_cls}">{mood_tag}</span>'}
     </header>
@@ -1326,8 +1349,20 @@ def write_report_dashboard(
     existing_dates = sorted(
         {p.stem for p in out_dir.glob("????-??-??.html")} | {run_date}
     )
+    tos_exports: dict[str, str] = {}
+    wl_name = f"tos_watchlist_{run_date}.csv"
+    ts_name = f"tos_levels_{run_date}.ts"
+    if (out_dir / wl_name).exists():
+        tos_exports["watchlist"] = wl_name
+    if (out_dir / ts_name).exists():
+        tos_exports["thinkscript"] = ts_name
     html_doc = render_report_html(
-        report_text, candidates_payload, available_dates=existing_dates, ctx=ctx, portfolio_payload=portfolio_payload
+        report_text,
+        candidates_payload,
+        available_dates=existing_dates,
+        ctx=ctx,
+        portfolio_payload=portfolio_payload,
+        tos_exports=tos_exports or None,
     )
     return write_html_pages(html_doc, run_date, out_dir)
 

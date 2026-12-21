@@ -22,3 +22,5 @@ data/portfolio_*.json
 data/positions.csv
 data/assessment_*.json
 data/assessment_checkpoints.json
+reports/tos_watchlist_*.csv
+reports/tos_levels_*.ts

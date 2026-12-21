@@ -321,6 +321,8 @@ if not written:
     report_path.write_text(plain_page("No stocks passed today's screen, so there are no new research ideas today.",
                                       payload, check_text, port_text, assessment_text, reminders_text), encoding="utf-8")
     await run_cli(["validate-report", "--report", report_path, "--candidates", candidates_path], "Validate empty brief")
+    await run_cli(["export-tos", "--report", report_path, "--candidates", candidates_path, *portfolio_html_args,
+                   "--output-dir", reports_dir], "Export thinkorswim watchlist and thinkScript overlay", check=False)
     await run_cli(["render-html", "--report", report_path, "--candidates", candidates_path, *portfolio_html_args],
                   "Render HTML dashboard")
     await run_cli(["mark-closes-reported", "--candidates", candidates_path, "--date", run_date],
@@ -474,6 +476,8 @@ else:
                        "--model-id", MODEL_LABEL], "Record verified signals into SQLite ledger")
     banner_args = ["--banner", "The critic review did not finish today: these are the analysts' cards, not reviewed."] \
         if critic_skipped else []
+    await run_cli(["export-tos", "--report", report_path, "--candidates", candidates_path, *portfolio_html_args,
+                   "--output-dir", reports_dir], "Export thinkorswim watchlist and thinkScript overlay", check=False)
     await run_cli(["render-html", "--report", report_path, "--candidates", candidates_path, *portfolio_html_args, *banner_args],
                   "Render graphic HTML web dashboard for daily report")
     await run_cli(["mark-closes-reported", "--candidates", candidates_path, "--date", run_date],

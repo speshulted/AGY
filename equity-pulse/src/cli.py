@@ -981,6 +981,25 @@ def cmd_render_html(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_export_tos(args: argparse.Namespace) -> int:
+    """Export thinkorswim watchlist CSV and thinkScript upper-chart levels overlay."""
+    from src.tos_export import write_tos_exports
+
+    rep_path = Path(args.report)
+    cand_path = Path(args.candidates) if getattr(args, "candidates", None) else None
+    port_path = Path(args.portfolio) if getattr(args, "portfolio", None) else None
+    out_dir = Path(args.output_dir) if getattr(args, "output_dir", None) else rep_path.parent
+    result = write_tos_exports(
+        rep_path,
+        candidates_path=cand_path,
+        portfolio_path=port_path,
+        output_dir=out_dir,
+        cfg=load_universe_config(),
+    )
+    print(json.dumps(result, indent=2))
+    return 0
+
+
 def cmd_assess_performance(args: argparse.Namespace) -> int:
     """Run since-inception performance assessment when a hard-coded checkpoint or 20/10 milestone is due."""
     from src.assessment import run_assessment_checkpoint
@@ -1354,6 +1373,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_html.set_defaults(func=cmd_render_html)
     p_html.add_argument("--banner", action="append", default=[], help="Banner sentence shown at the top (repeatable)")
     p_html.add_argument("--no-status", action="store_true", help="Skip the self-check strip and status line")
+
+    p_tos = sub.add_parser("export-tos", help="Export thinkorswim watchlist CSV and thinkScript chart levels study")
+    p_tos.add_argument("--report", required=True, help="Path to reports/YYYY-MM-DD.md")
+    p_tos.add_argument("--candidates", default=None, help="Optional path to data/candidates_YYYY-MM-DD.json")
+    p_tos.add_argument("--portfolio", default=None, help="Optional path to data/portfolio_YYYY-MM-DD.json")
+    p_tos.add_argument("--output-dir", default=None, help="Output directory (default: same folder as report)")
+    p_tos.set_defaults(func=cmd_export_tos)
 
     p_port = sub.add_parser("analyze-portfolio", help="Analyze brokerage positions CSV with live market/options/tax diagnostics")
     p_port.add_argument("--date", default=None, help="As-of date YYYY-MM-DD (default: today)")
