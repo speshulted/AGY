@@ -168,6 +168,9 @@ def _parse_cards_from_report(
                 "counter_thesis": counter,
                 "options_flow": truth.get("options_flow") or {},
                 "options_playbook": truth.get("options_playbook") or {},
+                "portfolio_guard": truth.get("portfolio_guard") or {},
+                "lazy_prices": truth.get("lazy_prices") or {},
+                "ats_footprint": truth.get("ats_footprint") or {},
                 "options_text": _extract_bullet(block, "Options Flow & Chain"),
                 "conviction": _extract_bullet(block, "Conviction"),
                 "review": _extract_bullet(block, "Review"),
@@ -575,6 +578,20 @@ def _render_card_html(c: dict[str, Any]) -> str:
             f'</div>'
         )
 
+    guard = c.get("portfolio_guard") or {}
+    guard_html = ""
+    if guard.get("status"):
+        g_status = str(guard["status"]).upper()
+        g_cls = "opt-bull" if g_status == "CLEAR" else ("opt-bear" if g_status == "CONCENTRATED" else "opt-neut")
+        g_flags = "".join(f'<div class="opt-top">{_esc(fl)}</div>' for fl in (guard.get("flags") or []))
+        guard_html = (
+            f'<div class="options-box">'
+            f'<div class="opt-head"><span class="opt-title">Portfolio Overlap &amp; Risk Budget</span>'
+            f'<span class="opt-pill {g_cls}">{_esc(g_status)}</span></div>'
+            f'<div class="opt-meta">{_esc(guard.get("size_note", ""))}</div>'
+            f'{g_flags}</div>'
+        )
+
     return f"""
     <article class="card" data-side="{_esc(c['direction'])}" data-bucket="{c['bucket']}">
       <div class="card-top">
@@ -607,6 +624,7 @@ def _render_card_html(c: dict[str, Any]) -> str:
 
       {options_html}
       {playbook_html}
+      {guard_html}
 
       <div class="drivers"><strong>Why it was picked:</strong> {_rich(c['drivers'])}</div>
       {_extra_bullets_html(c)}

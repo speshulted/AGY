@@ -63,12 +63,15 @@ class Form4Transaction:
     is_director: bool
     is_officer: bool
     transaction_date: str
-    transaction_code: str  # 'P' open-market purchase, 'S' sale, etc.
+    transaction_code: str  # 'P' open-market purchase, 'S' sale, 'F' tax withholding, etc.
     shares: float
     price: float
     value_usd: float
     is_10b5_1: bool
     filing_url: str = ""
+    is_tax_withholding: bool = False
+    is_discretionary: bool = True
+    footnote_excerpt: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -157,14 +160,22 @@ def _float_val(node: ET.Element | None, path: str) -> float:
         return 0.0
 
 
+_TAX_WITHHOLDING_RE = re.compile(
+    r"tax\s+withhold|withhold(?:ing)?\s+tax|sell[\s-]to[\s-]cover|satisfy\s+tax|cover\s+tax"
+    r"|tax\s+obligation|withhold(?:ing)?\s+obligation|mandatory\s+sale|automatic\s+sale"
+    r"|non[\s-]discretionary|vesting\s+of\s+(?:restricted|rsu|psu)|pay\s+(?:the\s+)?tax",
+    re.IGNORECASE,
+)
+
+
 def parse_form4_xml(xml_text: str, filing_url: str = "") -> list[Form4Transaction]:
-    """Parse an SEC Form 4 XML document into structured open-market transactions."""
+    """Parse an SEC Form 4 XML document into structured transactions with 10b5-1 and tax-cover filtering."""
     root = ET.fromstring(xml_text)
 
     footnotes: dict[str, str] = {}
     for fn in root.findall(".//footnotes/footnote"):
         fid = fn.attrib.get("id", "")
-        footnotes[fid] = "".join(fn.itertext()).strip()
+        footnotes[fid] = re.sub(r"\s+", " ", "".join(fn.itertext())).strip()
 
     # Track which footnote IDs are explicitly referenced by any transaction
     referenced_fn_ids = {
@@ -175,6 +186,7 @@ def parse_form4_xml(xml_text: str, filing_url: str = "") -> list[Form4Transactio
         text for fid, text in footnotes.items() if fid not in referenced_fn_ids
     ).lower()
     doc_has_unscoped_10b5_1 = bool(re.search(r"10b5-1|rule\s+10b5", unreferenced_fn_text))
+    doc_has_unscoped_tax = bool(_TAX_WITHHOLDING_RE.search(unreferenced_fn_text))
 
     owner_name = _text(root, ".//reportingOwner/reportingOwnerId/rptOwnerName", "Unknown")
     rel = root.find(".//reportingOwner/reportingOwnerRelationship")
@@ -189,14 +201,22 @@ def parse_form4_xml(xml_text: str, filing_url: str = "") -> list[Form4Transactio
         shares = _float_val(tx, "transactionAmounts/transactionShares/value")
         price = _float_val(tx, "transactionAmounts/transactionPricePerShare/value")
 
-        # Check transaction-specific footnote references for 10b5-1
+        # Check transaction-specific footnote references for 10b5-1 and tax-withholding / sell-to-cover
         fn_ids = [f.attrib.get("id", "") for f in tx.findall(".//footnoteId")]
-        tx_fn_text = " ".join(footnotes.get(fid, "") for fid in fn_ids).lower()
+        tx_fn_raw = " ".join(footnotes.get(fid, "") for fid in fn_ids if footnotes.get(fid)).strip()
+        tx_fn_text = tx_fn_raw.lower()
         is_10b5_1 = bool(re.search(r"10b5-1|rule\s+10b5", tx_fn_text)) or doc_has_unscoped_10b5_1
 
         # Also respect SEC Form 4 XML <aff10b5One> flag (introduced 2023)
         if _text(root, ".//aff10b5One") in {"1", "true", "True"}:
             is_10b5_1 = True
+
+        is_tax_withholding = (
+            code == "F"
+            or bool(_TAX_WITHHOLDING_RE.search(tx_fn_text))
+            or (code in {"S", "F"} and not fn_ids and doc_has_unscoped_tax)
+        )
+        is_discretionary = code in {"P", "S"} and not is_10b5_1 and not is_tax_withholding
 
         txs.append(
             Form4Transaction(
@@ -211,6 +231,9 @@ def parse_form4_xml(xml_text: str, filing_url: str = "") -> list[Form4Transactio
                 value_usd=round(shares * price, 2),
                 is_10b5_1=is_10b5_1,
                 filing_url=filing_url,
+                is_tax_withholding=is_tax_withholding,
+                is_discretionary=is_discretionary,
+                footnote_excerpt=tx_fn_raw[:180],
             )
         )
     return txs

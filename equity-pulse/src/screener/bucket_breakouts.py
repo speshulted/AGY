@@ -44,6 +44,7 @@ def score_bucket_1(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
     market = record.get("market", {})
     sec = record.get("sec", {})
     short_info = record.get("short_interest", {})
+    ats_info = record.get("ats_footprint") or {}
     options_flow = record.get("options_flow") or {}
     ctx = candidate_context(record)
 
@@ -109,6 +110,9 @@ def score_bucket_1(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
         if options_flow.get("unusual_call_flow"):
             score += 8.0
             reasons.append(_format_options_driver(options_flow, "LONG"))
+        if ats_info.get("ats_accumulation_spike"):
+            score += 6.0
+            reasons.append(f"FINRA ATS dark-pool accumulation ({ats_info.get('summary')})")
         if options_flow.get("unusual_put_flow"):
             warnings.append(
                 f"BEARISH OPTIONS FLOW DIVERGENCE: {_format_options_driver(options_flow, 'SHORT')}."
@@ -185,6 +189,10 @@ def score_bucket_1(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
         if options_flow.get("unusual_call_flow"):
             warnings.append(
                 f"BULLISH CALL FLOW SQUEEZE RISK: {_format_options_driver(options_flow, 'LONG')}."
+            )
+        if ats_info.get("ats_accumulation_spike"):
+            warnings.append(
+                f"DARK-POOL ACCUMULATION CONFLICT: FINRA ATS spike ({ats_info.get('summary')})."
             )
         if options_flow.get("has_options"):
             spr = options_flow.get("avg_atm_spread_pct")

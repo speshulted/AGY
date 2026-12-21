@@ -23,6 +23,7 @@ from src.config import (
     load_universe_config,
     require_sec_user_agent,
 )
+from src.ingest.finra_ats import fetch_recent_finra_ats, summarize_ats_footprint
 from src.ingest.finra_short import (
     FTD_MAX_AGE_DAYS,
     _ftd_date,
@@ -224,6 +225,12 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     else:
         feeds["ftd_status"] = "ok" if ftd_dates else "no fails-to-deliver data loaded"
     pass1_ftd = ftd_map if feeds["ftd_status"] == "ok" else None
+    ats_map = (
+        {}
+        if getattr(args, "skip_ats", False)
+        else fetch_recent_finra_ats(as_of, weeks=2 if args.smoke else 5, report=feeds,
+                                    cache_dir=DATA_DIR / "finra_ats")
+    )
 
     mode = "smoke" if args.smoke else ("custom" if args.tickers else "full_us_twopass")
     total_directory_size = 0
@@ -385,6 +392,12 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             snap.float_estimated = True
         short_summary = summarize_short_trends(finra_maps, sym, ftd_records=ftd_map.get(sym),
                                                float_shares=snap.float_shares, ftd_dates=ftd_dates, as_of=as_of)
+        est_adv = (
+            snap.avg_dollar_vol_20d / snap.close
+            if (snap.avg_dollar_vol_20d and snap.close and snap.close > 0)
+            else None
+        )
+        ats_summary = summarize_ats_footprint(ats_map.get(sym), avg_daily_vol_20d=est_adv)
         earnings_sig = merge_yahoo_earnings_date(
             fetch_finnhub_earnings_signal(sym, as_of, calendar=calendar), snap.days_to_earnings, as_of)
         if yahoo_ok:
@@ -410,6 +423,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             "market": snap.to_dict(),
             "sec": sec_profile,
             "short_interest": short_summary,
+            "ats_footprint": ats_summary,
             "earnings": earnings_sig,
             "options_flow": options_sig,
         }
@@ -1097,16 +1111,42 @@ RUNS_PATH_NAME = "runs.jsonl"
 
 
 def cmd_enrich(args: argparse.Namespace) -> int:
-    """Industry funds, small-cap sector fund and peer valuation on every candidate (src/enrich.py)."""
+    """Industry funds, small-cap sector fund, peer valuation, and Lazy Prices 10-Q/10-K diff on every candidate."""
     from src.enrich import enrich_candidates, needs_enrichment
+    from src.ingest.lazy_prices import fetch_lazy_prices_for_ticker
 
     path = Path(args.candidates)
-    if args.only_if_missing and not needs_enrichment(path):
+    skip_lp = bool(getattr(args, "skip_lazy_prices", False))
+    if args.only_if_missing and not needs_enrichment(path) and skip_lp:
         print(json.dumps({"enriched": False, "reason": "already enriched"}))
         return 0
     deadline = time.monotonic() + float(args.budget_sec) if args.budget_sec else None
-    enrich_candidates(path, give_up=(lambda: time.monotonic() > deadline) if deadline else None)
-    print(json.dumps({"enriched": True, "candidates": str(path)}))
+    lp_fetcher = None
+    if not skip_lp:
+        sec_client = SecEdgarClient()
+        sec_client.cik_cache_path = DATA_DIR / "sec_ticker_map.json"
+        lp_fetcher = lambda sym, cik=None: fetch_lazy_prices_for_ticker(sec_client, sym, cik=cik)
+    enrich_candidates(
+        path,
+        give_up=(lambda: time.monotonic() > deadline) if deadline else None,
+        lazy_prices_fetcher=lp_fetcher,
+    )
+    print(json.dumps({"enriched": True, "candidates": str(path), "lazy_prices": not skip_lp}))
+    return 0
+
+
+def cmd_portfolio_guard(args: argparse.Namespace) -> int:
+    """Apply deterministic portfolio correlation, sector concentration, and risk-budget checks to candidates."""
+    from src.portfolio_guard import apply_portfolio_guard
+
+    out = apply_portfolio_guard(
+        Path(args.candidates),
+        portfolio_path=Path(args.portfolio) if getattr(args, "portfolio", None) else None,
+        max_risk_per_trade_pct=float(args.max_risk_pct),
+        max_position_pct=float(args.max_position_pct),
+        max_sector_pct=float(args.max_sector_pct),
+    )
+    print(json.dumps(out, indent=2))
     return 0
 
 
@@ -1318,6 +1358,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ingest.add_argument("--max-universe", type=int, default=0, help="Optional cap on Pass-1 universe size (0 = all US equities)")
     p_ingest.add_argument("--max-enrich", type=int, default=0, help="Optional cap on Pass-2 SEC enrichment count (default: universe.yaml)")
     p_ingest.add_argument("--skip-options", action="store_true", help="Skip yfinance options-chain ingestion")
+    p_ingest.add_argument("--skip-ats", action="store_true", help="Skip FINRA weekly ATS dark-pool ingestion")
     p_ingest.add_argument("--skip-etfs", action="store_true", help="Skip Bucket 4 ETF & multi-asset sleeve ingestion")
     p_ingest.add_argument("--etf-only", action="store_true", help="Ingest only the Bucket 4 ETF & multi-asset sleeve + SPY/IWM")
     p_ingest.add_argument("--pass2-budget-sec", type=float, default=0,
@@ -1395,11 +1436,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_port.add_argument("--write-markdown", default=None, help="Optional path to write deterministic fallback Markdown")
     p_port.set_defaults(func=cmd_analyze_portfolio)
 
-    p_enr = sub.add_parser("enrich", help="Add industry/small-cap fund comparison and peer valuation to candidates")
+    p_enr = sub.add_parser("enrich", help="Add industry/small-cap fund comparison, peer valuation, and Lazy Prices diff")
     p_enr.add_argument("--candidates", required=True, help="Path to data/candidates_YYYY-MM-DD.json")
     p_enr.add_argument("--only-if-missing", action="store_true", help="Skip when the file is already enriched")
+    p_enr.add_argument("--skip-lazy-prices", action="store_true", help="Skip SEC 10-Q/10-K Lazy Prices text diffing")
     p_enr.add_argument("--budget-sec", type=float, default=0, help="Stop enriching after this many seconds (0 = no limit)")
     p_enr.set_defaults(func=cmd_enrich)
+
+    p_pg = sub.add_parser("portfolio-guard", help="Annotate candidates with portfolio overlap and 1%-risk sizing ceilings")
+    p_pg.add_argument("--candidates", required=True, help="Path to data/candidates_YYYY-MM-DD.json")
+    p_pg.add_argument("--portfolio", default=None, help="Optional path to data/portfolio_YYYY-MM-DD.json")
+    p_pg.add_argument("--max-risk-pct", type=float, default=0.01, help="Illustrative risk budget per setup (default 0.01)")
+    p_pg.add_argument("--max-position-pct", type=float, default=0.10, help="Illustrative single-position cap (default 0.10)")
+    p_pg.add_argument("--max-sector-pct", type=float, default=0.25, help="Correlated sector warning cap (default 0.25)")
+    p_pg.set_defaults(func=cmd_portfolio_guard)
 
     p_sh = sub.add_parser("record-shadow", help="Record every screen candidate as a screen-alone baseline row")
     p_sh.add_argument("--candidates", required=True)

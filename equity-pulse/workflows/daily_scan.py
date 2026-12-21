@@ -202,6 +202,11 @@ if portfolio_csv.exists():
 else:
     log(f"No portfolio file at {portfolio_csv}; skipping Portfolio Action Plan")
 
+guard_cmd = ["portfolio-guard", "--candidates", candidates_path]
+if has_portfolio:
+    guard_cmd += ["--portfolio", portfolio_json]
+await run_cli(guard_cmd, "Apply portfolio correlation and 1%-risk sizing guard", check=False)
+
 reminders_file = work_dir / "scheduled_reminders.md"
 reminders_text = None
 rem_cmd = ["reminders", "check-due", "--date", run_date, "--out-md", reminders_file, "--mark-triggered"]
@@ -346,6 +351,46 @@ else:
         raise RuntimeError("Every analyst pass failed; no brief written.")
 
     # -----------------------------------------------------------------------------------------------------------
+    phase("Stage 2.5: Structured Bull vs. Bear Debate")
+    debate_targets = [(c, t) for c, t in good if "### [" in t]
+
+    async def debater(pair):
+        c, analyst_text = pair
+        side_role = "Bear Prosecutor" if str(c.get("direction", "")).upper() == "LONG" else "Bull Defender"
+        b = int(c["bucket"])
+        one = {"run_date": payload.get("run_date"), "macro": payload.get("macro"), "buckets": {f"bucket_{b}": [c]}}
+        prompt = (
+            f"Follow the role spec in `{specs / 'devil-advocate-debater.md'}` exactly (read it first) and the standing "
+            f"rules in `{rules}`. Act as the {side_role} against the analyst's draft card for {c['ticker']} "
+            f"({c['direction']}, Bucket {b}). Do not edit any file. Return your `#### Adversarial Debate — {c['ticker']}` "
+            "block via finish.\n\n# Analyst Draft & Evidence\n"
+            + analyst_text
+            + "\n\n# Candidate JSON\n```json\n"
+            + json.dumps(one, indent=2, default=str)
+            + "\n```\n"
+        )
+        async with sem:
+            try:
+                text = await agent(
+                    prompt,
+                    schema={"type": "string"},
+                    role=f"Debater {c['ticker']} ({side_role})",
+                    type_name="self",
+                )
+                return id(c), (text or "").strip()
+            except Exception as exc:
+                log(f"warning: Stage 2.5 debate failed for {c['ticker']}: {exc}")
+                return id(c), ""
+
+    debate_by_id: dict[int, str] = {}
+    if debate_targets:
+        debate_results = await parallel(debate_targets, debater)
+        debate_by_id = {cid: txt for cid, txt in debate_results if txt}
+        if debate_by_id:
+            (work_dir / "debate_notes.md").write_text("\n\n".join(debate_by_id.values()) + "\n", encoding="utf-8")
+        log(f"Completed Stage 2.5 Bull/Bear debate on {len(debate_by_id)} of {len(debate_targets)} draft cards")
+
+    # -----------------------------------------------------------------------------------------------------------
     phase("Stage 3: Adversarial Risk Critic & Deterministic Validation")
     # The critic's JSON: only the candidates that got a write-up, with the full scorecard (including the
     # current-setup lines) minus the figures that judge shorts against holding IWM (fork review item 6).
@@ -374,7 +419,9 @@ else:
             if b_i == 4
             else ("Forensic Fundamental Analyst" if b_i == 3 else "Catalyst & Swing Analyst")
         )
-        parts.append(f"\n## {c['ticker']} ({c['direction']}, Bucket {c['bucket']}) — {who}\n{t}\n")
+        debate_txt = debate_by_id.get(id(c), "")
+        parts.append(f"\n## {c['ticker']} ({c['direction']}, Bucket {c['bucket']}) — {who}\n{t}\n"
+                     + (f"\n{debate_txt}\n" if debate_txt else ""))
     writeups = "".join(parts)
     (work_dir / "analyst_writeups.md").write_text(writeups, encoding="utf-8")
 
@@ -484,7 +531,7 @@ else:
                   "Mark reported closes", check=False)
     await log_run("brief" if cards else "all_rejected", universe=universe_n, with_bars=with_bars_n,
                   candidates=len(cands), cards=cards,
-                  calls=len(written) + 1 + (1 if open_picks else 0) + (1 if has_portfolio else 0),
+                  calls=len(written) + len(debate_targets) + 1 + (1 if open_picks else 0) + (1 if has_portfolio else 0),
                   critic_skipped=critic_skipped, grade_failed=grade_failed)
     await run_cli(["notify", "--report", report_path, *portfolio_html_args, *dry_run_args], "Dispatch daily mobile digest")
     _, chk, _ = await run_cli(["selfcheck"], "Pipeline self-check", check=False)

@@ -69,7 +69,10 @@ def _role(tx: dict[str, Any]) -> str:
 
 def _form4(tx: dict[str, Any]) -> dict[str, Any]:
     code = str(tx.get("transaction_code") or "").upper()
-    return {
+    is_10b5 = bool(tx.get("is_10b5_1"))
+    is_tax = bool(tx.get("is_tax_withholding")) or code == "F"
+    is_disc = bool(tx.get("is_discretionary", code in {"P", "S"} and not is_10b5 and not is_tax))
+    out: dict[str, Any] = {
         "date": tx.get("transaction_date") or None,
         "who": tx.get("insider_name") or None,
         "role": _role(tx),
@@ -77,12 +80,17 @@ def _form4(tx: dict[str, Any]) -> dict[str, Any]:
         "is_director": bool(tx.get("is_director")),
         "code": code or None,
         "code_meaning": FORM4_CODES.get(code, "other"),
-        "is_10b5_1": bool(tx.get("is_10b5_1")),
+        "is_10b5_1": is_10b5,
+        "is_tax_withholding": is_tax,
+        "is_discretionary": is_disc,
         "shares": tx.get("shares"),
         "price": tx.get("price"),
         "value_usd": tx.get("value_usd"),
         "filing_url": tx.get("filing_url") or None,
     }
+    if tx.get("footnote_excerpt"):
+        out["footnote_excerpt"] = str(tx["footnote_excerpt"])
+    return out
 
 
 def _eight_k(ev: dict[str, Any]) -> dict[str, Any]:
@@ -107,10 +115,26 @@ def _insider_summary(txs: list[dict[str, Any]]) -> dict[str, Any]:
     buys, buys_usd = total("P")
     sales, sales_usd = total("S")
     planned, planned_usd = total("S", planned=True)
+    tax_rows = [
+        t for t in txs
+        if str(t.get("transaction_code")).upper() == "F"
+        or (str(t.get("transaction_code")).upper() == "S" and bool(t.get("is_tax_withholding")))
+    ]
+    disc_sales_rows = [
+        t for t in txs
+        if str(t.get("transaction_code")).upper() == "S"
+        and not bool(t.get("is_10b5_1"))
+        and not bool(t.get("is_tax_withholding"))
+        and bool(t.get("is_discretionary", True))
+    ]
     return {
         "open_market_buys": buys, "open_market_buys_usd": buys_usd,
         "open_market_sales": sales, "open_market_sales_usd": sales_usd,
+        "discretionary_sales": len(disc_sales_rows),
+        "discretionary_sales_usd": round(sum(float(t.get("value_usd") or 0.0) for t in disc_sales_rows), 2),
         "planned_10b5_1_sales": planned, "planned_10b5_1_sales_usd": planned_usd,
+        "tax_withholding_sales": len(tax_rows),
+        "tax_withholding_sales_usd": round(sum(float(t.get("value_usd") or 0.0) for t in tax_rows), 2),
         "window_days": 14,
     }
 
@@ -193,6 +217,8 @@ def candidate_context(record: dict[str, Any]) -> dict[str, Any]:
         "fundamentals_status": fundamentals_status,
         "dilution": dilution,
         "short_interest": short_interest,
+        "ats_footprint": record.get("ats_footprint") or None,
+        "lazy_prices": sec.get("lazy_prices") or record.get("lazy_prices") or None,
         "earnings": earnings,
         "earnings_date_known": earnings_date_known,
         "eps_revision_known": bool(earnings.get("eps_revision_known")),

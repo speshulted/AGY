@@ -27,6 +27,7 @@ def score_bucket_2(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
     market = record.get("market", {})
     sec = record.get("sec", {})
     short_info = record.get("short_interest", {})
+    ats_info = record.get("ats_footprint") or {}
     earnings = record.get("earnings", {})
     options_flow = record.get("options_flow") or {}
     ctx = candidate_context(record)
@@ -50,11 +51,13 @@ def score_bucket_2(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
 
     form4_txs = sec.get("form4_transactions", [])
 
-    # Qualifying open-market non-10b5-1 insider buys by officers/directors
+    # Qualifying discretionary open-market non-10b5-1 insider buys by officers/directors
     buys = [
         tx for tx in form4_txs
         if tx.get("transaction_code") == "P"
         and not tx.get("is_10b5_1")
+        and not tx.get("is_tax_withholding")
+        and tx.get("is_discretionary", True)
         and (tx.get("is_officer") or tx.get("is_director"))
     ]
     unique_buyers = {tx.get("insider_name") for tx in buys}
@@ -112,6 +115,9 @@ def score_bucket_2(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
             )
         if options_flow.get("unusual_put_flow"):
             long_warnings.append("BEARISH OPTIONS FLOW DIVERGENCE: Elevated put volume vs OI.")
+        if ats_info.get("ats_accumulation_spike"):
+            score += 6.0
+            reasons.append(f"FINRA ATS dark-pool accumulation ({ats_info.get('summary')})")
 
         levels = _build_swing_levels("LONG", close, market.get("atr14"), cfg.min_reward_risk_ratio, market=market)
         if levels is not None:  # None: no reachable structure-anchored target at the minimum R:R
@@ -148,10 +154,14 @@ def score_bucket_2(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
                 }
             )
 
-    # --- SHORT: Insider Distribution + Trend Roll OR Unusual Bearish Options Flow ---
+    # --- SHORT: Discretionary Officer Distribution (excludes 10b5-1 & tax-cover sales) + Trend Roll ---
     officer_sales = [
         tx for tx in form4_txs
-        if tx.get("transaction_code") == "S" and tx.get("is_officer")
+        if tx.get("transaction_code") == "S"
+        and tx.get("is_officer")
+        and not tx.get("is_10b5_1")
+        and not tx.get("is_tax_withholding")
+        and tx.get("is_discretionary", True)
     ]
     unique_sellers = {tx.get("insider_name") for tx in officer_sales}
     below_sma50_lh = bool(sma50 is not None and close < sma50 and market.get("has_lower_high_under_sma50"))
@@ -191,6 +201,10 @@ def score_bucket_2(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
             )
         if options_flow.get("unusual_call_flow"):
             short_warnings.append("BULLISH CALL FLOW SQUEEZE RISK: Elevated call volume vs OI.")
+        if ats_info.get("ats_accumulation_spike"):
+            short_warnings.append(
+                f"DARK-POOL ACCUMULATION CONFLICT: FINRA ATS spike ({ats_info.get('summary')})."
+            )
 
         levels = _build_swing_levels("SHORT", close, market.get("atr14"), cfg.min_reward_risk_ratio, market=market)
         if levels is not None:  # None: no reachable structure-anchored target at the minimum R:R

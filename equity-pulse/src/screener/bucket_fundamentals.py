@@ -114,6 +114,11 @@ def score_bucket_3(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
             )
 
         long_warnings: list[str] = []
+        lazy = sec.get("lazy_prices") or record.get("lazy_prices") or {}
+        if lazy.get("available") and lazy.get("signal") == "HIGH_CHANGE":
+            long_warnings.append(
+                f"LAZY PRICES FILING SHIFT: {lazy.get('summary')} — verify Risk Factors and MD&A wording changes."
+            )
         if options_flow.get("unusual_call_flow"):
             reasons.append(
                 f"Options flow confirmation: bullish call flow (P/C vol {options_flow.get('put_call_volume_ratio')})"
@@ -201,6 +206,11 @@ def score_bucket_3(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
         if distress:
             score += 12.0
             reasons.append(f"Balance-sheet distress: Altman Z = {altman_z:.2f} (<1.8)")
+
+        lazy = sec.get("lazy_prices") or record.get("lazy_prices") or {}
+        if lazy.get("available") and lazy.get("signal") == "HIGH_CHANGE":
+            score += 8.0
+            reasons.append(f"Lazy Prices filing shift: {lazy.get('summary')}")
 
         if dilution.get("has_active_shelf_90d"):
             if dilution.get("baby_shelf_constrained"):

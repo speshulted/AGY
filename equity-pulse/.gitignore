@@ -18,6 +18,7 @@ data/setups.jsonl
 data/draft_*.md
 data/sec_ticker_map.json
 data/sec_ftd/
+data/finra_ats/
 data/portfolio_*.json
 data/positions.csv
 data/assessment_*.json
