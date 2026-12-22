@@ -186,6 +186,12 @@ await run_cli(["record-shadow", "--candidates", candidates_path, "--date", run_d
 
 portfolio_fallback_md = work_dir / "portfolio_fallback.md"
 has_portfolio = False
+if (data_dir / "schwab_tokens.json").exists() and not args.get("positions_csv"):
+    rc_sy, _, err_sy = await run_cli(
+        ["schwab-sync", "--positions", portfolio_csv, "--orders", orders_csv],
+        "Sync live read-only Schwab positions and open orders", check=False)
+    if rc_sy != 0:
+        log(f"warning: Schwab read-only sync skipped/failed (falling back to existing CSV): {err_sy[-250:]}")
 if portfolio_csv.exists():
     port_cmd = [
         "analyze-portfolio", "--date", run_date, "--positions", portfolio_csv, "--candidates", candidates_path,
@@ -217,6 +223,18 @@ rem_res = json_tail(rem_out) if rc_rem == 0 else None
 if rem_res and rem_res.get("due_count") and reminders_file.exists():
     reminders_text = reminders_file.read_text(encoding="utf-8").strip()
     log("Scheduled reminders triggered:", [r.get("id") for r in (rem_res.get("due") or [])])
+
+schwab_reauth_file = work_dir / "schwab_reauth.md"
+rc_sr, sr_out, _ = await run_cli(
+    ["schwab-reauth-check", "--notify", "--out-md", schwab_reauth_file, *dry_run_args],
+    "Check 7-day Schwab OAuth token freshness", check=False)
+sr_res = json_tail(sr_out) if rc_sr == 0 else None
+if sr_res and sr_res.get("reauth_needed") and schwab_reauth_file.exists():
+    sr_md = schwab_reauth_file.read_text(encoding="utf-8").strip()
+    if sr_md:
+        reminders_text = (reminders_text + "\n" + sr_md) if reminders_text else sr_md
+        reminders_file.write_text(reminders_text + "\n", encoding="utf-8")
+        log(f"Schwab 7-day re-auth alert queued: {sr_res.get('status_code')}")
 
 payload = json.loads(candidates_path.read_text(encoding="utf-8"))
 cands = [c for k in ("bucket_1", "bucket_2", "bucket_3", "bucket_4") for c in (payload.get("buckets", {}).get(k) or [])]

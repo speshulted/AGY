@@ -36,6 +36,7 @@ class OptionsFlowSummary:
     flow_bias: str = "NONE"  # "BULLISH" | "BEARISH" | "NEUTRAL" | "NONE"
     top_unusual_contracts: list[dict[str, Any]] = field(default_factory=list)
     chain_quotes: dict[str, dict[str, list[dict[str, Any]]]] = field(default_factory=dict)
+    gex: dict[str, Any] = field(default_factory=dict)
     source: str = "unavailable"
 
     def to_dict(self) -> dict[str, Any]:
@@ -183,18 +184,21 @@ def summarize_options_chains(
                     moneyness = (strike - spot_price) / spot_price
                     # Save compact near-spot listed strikes (+/- 35%) for deterministic Call/Put blueprints
                     if -0.35 <= moneyness <= 0.35:
-                        exp_quotes[opt_type].append(
-                            {
-                                "strike": round(strike, 2),
-                                "bid": round(bid, 2) if bid is not None else None,
-                                "ask": round(ask, 2) if ask is not None else None,
-                                "mid": round(mid, 2) if mid is not None else None,
-                                "last": round(last, 2) if last is not None else None,
-                                "volume": vol,
-                                "open_interest": oi,
-                                "iv": round(iv, 4) if iv is not None else None,
-                            }
-                        )
+                        q_row: dict[str, Any] = {
+                            "strike": round(strike, 2),
+                            "bid": round(bid, 2) if bid is not None else None,
+                            "ask": round(ask, 2) if ask is not None else None,
+                            "mid": round(mid, 2) if mid is not None else None,
+                            "last": round(last, 2) if last is not None else None,
+                            "volume": vol,
+                            "open_interest": oi,
+                            "iv": round(iv, 4) if iv is not None else None,
+                        }
+                        for greek in ("delta", "gamma", "theta"):
+                            gval = _safe_float(row.get(greek)) if greek in row else None
+                            if gval is not None:
+                                q_row[greek] = round(gval, 4)
+                        exp_quotes[opt_type].append(q_row)
                     # Near-ATM band: within +/- 5% of spot
                     if abs(moneyness) <= 0.05:
                         if _usable_iv(iv, bid):
@@ -557,10 +561,38 @@ def fetch_options_flow(
     as_of: dt.date,
     yf_session: Any | None = None,
     max_expirations: int = 2,
+    schwab_client: Any | None = None,
+    use_schwab: bool = True,
 ) -> dict[str, Any]:
-    """Fetch near-term yfinance option chains and return a serialized OptionsFlowSummary."""
+    """Fetch near-term option chains (live Schwab Market Data when authenticated, else yfinance fallback)."""
     if not spot_price or spot_price <= 0:
         return OptionsFlowSummary().to_dict()
+
+    # Prefer official read-only Schwab Market Data live chains (real bid/ask, IV, Greeks, GEX) when available
+    if schwab_client is not None or use_schwab:
+        try:
+            from src.ingest.schwab_client import SchwabReadOnlyClient, parse_schwab_option_chain, schwab_ready
+
+            client = schwab_client
+            if client is None and schwab_ready():
+                client = SchwabReadOnlyClient()
+            if client is not None:
+                to_d = (as_of + dt.timedelta(days=65)).isoformat()
+                raw_chain = client.get_option_chain(
+                    ticker.upper(),
+                    contract_type="ALL",
+                    strike_count=24,
+                    from_date=as_of.isoformat(),
+                    to_date=to_d,
+                )
+                if raw_chain and (raw_chain.get("callExpDateMap") or raw_chain.get("putExpDateMap")):
+                    live_spot, chains, gex = parse_schwab_option_chain(raw_chain, as_of, max_expirations=max_expirations)
+                    if chains:
+                        summary = summarize_options_chains(live_spot or spot_price, as_of, chains, source="schwab")
+                        summary.gex = gex
+                        return summary.to_dict()
+        except Exception:
+            pass  # seamless fallback to yfinance
 
     try:
         import yfinance as yf

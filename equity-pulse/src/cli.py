@@ -928,6 +928,23 @@ def cmd_check_covered_calls(args: argparse.Namespace) -> int:
         cache_records=None,
         orders_path=orders_path,
     )
+    core_positions = analysis.get("core_positions") or []
+    priced_sources = [str(p.get("price_source") or "") for p in core_positions if p.get("price_source")]
+    live_priced_count = sum(1 for src in priced_sources if src.startswith("live"))
+    opps = (analysis.get("risk_diagnostics") or {}).get("options_opportunities") or []
+    if priced_sources and live_priced_count == 0 and not opps:
+        payload = {
+            "ok": False,
+            "as_of": as_of.isoformat(),
+            "positions_source": str(pos_path),
+            "error": "live_market_fetch_failed",
+            "core_positions_count": len(core_positions),
+            "live_priced_count": 0,
+            "hint": "All live quote and option downloads failed. Check network access or run outside the sandbox.",
+        }
+        print(json.dumps(payload, indent=2, default=str))
+        return 1
+
     if args.save_portfolio:
         out_path = DATA_DIR / f"portfolio_{as_of.isoformat()}.json"
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -943,7 +960,6 @@ def cmd_check_covered_calls(args: argparse.Namespace) -> int:
         require_pre_earnings=bool(args.require_pre_earnings),
         require_above_cost=bool(args.require_above_cost),
     )
-    opps = (analysis.get("risk_diagnostics") or {}).get("options_opportunities") or []
     summary_counts: dict[str, int] = {}
     watchlist: list[dict[str, Any]] = []
     for o in opps:
@@ -1147,6 +1163,160 @@ def cmd_portfolio_guard(args: argparse.Namespace) -> int:
         max_sector_pct=float(args.max_sector_pct),
     )
     print(json.dumps(out, indent=2))
+    return 0
+
+
+def cmd_schwab_auth(args: argparse.Namespace) -> int:
+    """Complete read-only Charles Schwab OAuth 2.0 3-legged login and store tokens locally (never printed)."""
+    from src.ingest.schwab_client import SchwabAuthError, SchwabReadOnlyClient, build_authorize_url
+
+    client = SchwabReadOnlyClient()
+    if not client.app_key or not client.app_secret:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": "Set SCHWAB_APP_KEY, SCHWAB_APP_SECRET, and SCHWAB_CALLBACK_URL in equity-pulse/.env first.",
+                },
+                indent=2,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+    auth_url = build_authorize_url(client.app_key, client.callback_url)
+    if getattr(args, "print_url_only", False):
+        print(json.dumps({"ok": True, "authorize_url": auth_url, "callback_url": client.callback_url}, indent=2))
+        return 0
+
+    raw_cb = getattr(args, "callback_response", None)
+    if not raw_cb:
+        if getattr(args, "open_browser", False):
+            import webbrowser
+
+            try:
+                webbrowser.open(auth_url)
+            except Exception:
+                pass
+        print("\n1. Open this URL in your browser and approve read-only access:\n", file=sys.stderr)
+        print(f"   {auth_url}\n", file=sys.stderr)
+        print(
+            "2. After login, your browser will redirect to your callback URL (it may show a connection-refused page; "
+            "that is normal). Copy the FULL URL from the browser address bar and paste it below.\n",
+            file=sys.stderr,
+        )
+        raw_cb = input("Paste full redirect URL (or authorization code): ").strip()
+
+    try:
+        status = client.exchange_authorization_code(raw_cb)
+    except SchwabAuthError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2), file=sys.stderr)
+        return 1
+    print(json.dumps({"ok": True, "status": status}, indent=2))
+    return 0
+
+
+def cmd_schwab_reauth_check(args: argparse.Namespace) -> int:
+    """Check Schwab 7-day refresh token expiry; optionally notify, write brief reminder, or open browser to re-auth."""
+    from src.ingest.schwab_client import SchwabAuthError, run_schwab_reauth_check
+
+    try:
+        res = run_schwab_reauth_check(
+            warn_before_hours=float(args.warn_hours),
+            open_browser=bool(args.open_browser),
+            notify=bool(args.notify),
+            dry_run=bool(args.dry_run),
+            force=bool(args.force),
+            out_md=Path(args.out_md) if getattr(args, "out_md", None) else None,
+        )
+    except SchwabAuthError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2), file=sys.stderr)
+        return 1
+    print(json.dumps({"ok": True, **res}, indent=2, default=str))
+    return 0
+
+
+def cmd_schwab_status(args: argparse.Namespace) -> int:
+    """Check non-secret Charles Schwab OAuth token status and optional read-only test quote."""
+    from src.ingest.schwab_client import SchwabReadOnlyClient
+
+    client = SchwabReadOnlyClient()
+    out: dict[str, Any] = {"ok": True, "status": client.token_status()}
+    if getattr(args, "test_quote", None):
+        sym = str(args.test_quote).strip().upper()
+        try:
+            q = client.get_quotes([sym])
+            entry = q.get(sym) or {}
+            quote = entry.get("quote") if isinstance(entry.get("quote"), dict) else entry
+            out["test_quote"] = {
+                "symbol": sym,
+                "lastPrice": quote.get("lastPrice"),
+                "bidPrice": quote.get("bidPrice"),
+                "askPrice": quote.get("askPrice"),
+            }
+        except Exception as exc:
+            out["ok"] = False
+            out["test_quote_error"] = str(exc)
+    print(json.dumps(out, indent=2))
+    return 0 if out["ok"] else 1
+
+
+def cmd_schwab_sync(args: argparse.Namespace) -> int:
+    """Pull read-only Schwab positions and open orders into data/positions.csv and data/orders.csv."""
+    from src.ingest.schwab_client import SchwabReadOnlyClient
+    from src.schwab_sync import sync_schwab_portfolio
+
+    client = SchwabReadOnlyClient()
+    try:
+        res = sync_schwab_portfolio(
+            client,
+            positions_path=Path(args.positions) if getattr(args, "positions", None) else None,
+            orders_path=Path(args.orders) if getattr(args, "orders", None) else None,
+            account_hash=getattr(args, "account_hash", None),
+        )
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2), file=sys.stderr)
+        return 1
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def cmd_check_intraday(args: argparse.Namespace) -> int:
+    """Check live Schwab quotes against today's surviving setup Entry Zones, Stops, and Targets."""
+    from src.ingest.schwab_client import SchwabReadOnlyClient
+    from src.intraday_alerts import latest_report_paths, run_intraday_alert_check
+    from src.tos_export import extract_tos_data
+
+    rep = Path(args.report) if getattr(args, "report", None) else None
+    cand = Path(args.candidates) if getattr(args, "candidates", None) else None
+    if rep is None:
+        rep, auto_cand = latest_report_paths(REPORTS_DIR, DATA_DIR)
+        cand = cand or auto_cand
+    if rep is None or not rep.exists():
+        print(json.dumps({"ok": False, "error": "No dated report found in reports/."}), file=sys.stderr)
+        return 1
+
+    cand_payload = json.loads(cand.read_text(encoding="utf-8")) if cand and cand.exists() else None
+    data = extract_tos_data(rep.read_text(encoding="utf-8"), cand_payload, None, cfg=load_universe_config())
+    syms = [s["ticker"] for s in data["setups"]]
+    live_quotes: dict[str, Any] = {}
+    if syms:
+        try:
+            live_quotes = SchwabReadOnlyClient().get_quotes(syms)
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": f"Schwab live quote fetch failed: {exc}"}), file=sys.stderr)
+            return 1
+
+    res = run_intraday_alert_check(
+        rep,
+        cand,
+        live_quotes,
+        as_of=args.date,
+        state_path=Path(args.state_file) if getattr(args, "state_file", None) else None,
+        force=bool(args.force),
+        dry_run=bool(args.dry_run),
+    )
+    print(json.dumps(res, indent=2, default=str))
     return 0
 
 
@@ -1450,6 +1620,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_pg.add_argument("--max-position-pct", type=float, default=0.10, help="Illustrative single-position cap (default 0.10)")
     p_pg.add_argument("--max-sector-pct", type=float, default=0.25, help="Correlated sector warning cap (default 0.25)")
     p_pg.set_defaults(func=cmd_portfolio_guard)
+
+    p_sa = sub.add_parser("schwab-auth", help="Run read-only Charles Schwab OAuth 2.0 login and store tokens locally")
+    p_sa.add_argument("--print-url-only", action="store_true", help="Print the Schwab OAuth authorize URL and exit")
+    p_sa.add_argument("--open-browser", action="store_true", help="Automatically open the Schwab OAuth URL in your default browser")
+    p_sa.add_argument("--callback-response", default=None, help="Full redirect URL or authorization code (non-interactive)")
+    p_sa.set_defaults(func=cmd_schwab_auth)
+
+    p_sr = sub.add_parser("schwab-reauth-check", help="Check 7-day Schwab refresh token expiry and prompt/notify before expiration")
+    p_sr.add_argument("--warn-hours", type=float, default=36.0, help="Hours before 7-day expiry to trigger re-auth reminder (default 36)")
+    p_sr.add_argument("--open-browser", action="store_true", help="Open browser and prompt for redirect URL when re-auth is due")
+    p_sr.add_argument("--notify", action="store_true", help="Send deduplicated push/email alert when re-auth is due")
+    p_sr.add_argument("--dry-run", action="store_true", help="Format alert without sending network push/email")
+    p_sr.add_argument("--force", action="store_true", help="Trigger even if token still has > warn-hours remaining")
+    p_sr.add_argument("--out-md", default=None, help="Optional Markdown file path to write brief reminder bullet when due")
+    p_sr.set_defaults(func=cmd_schwab_reauth_check)
+
+    p_ss = sub.add_parser("schwab-status", help="Inspect Charles Schwab OAuth token expiry and optional live test quote")
+    p_ss.add_argument("--test-quote", default=None, help="Optional ticker symbol (e.g. SPY) to verify live read-only quotes")
+    p_ss.set_defaults(func=cmd_schwab_status)
+
+    p_sy = sub.add_parser("schwab-sync", help="Sync read-only Schwab positions and open orders into local CSVs")
+    p_sy.add_argument("--account-hash", default=None, help="Optional encrypted Schwab account hash (default: all linked)")
+    p_sy.add_argument("--positions", default=None, help="Output CSV path (default: data/positions.csv)")
+    p_sy.add_argument("--orders", default=None, help="Output CSV path (default: data/orders.csv)")
+    p_sy.set_defaults(func=cmd_schwab_sync)
+
+    p_ci = sub.add_parser("check-intraday", help="Check live Schwab quotes against today's setup Entry Zones, Stops, and Targets")
+    p_ci.add_argument("--date", default=None, help="As-of date YYYY-MM-DD (default: report date)")
+    p_ci.add_argument("--report", default=None, help="Path to reports/YYYY-MM-DD.md (default: newest report)")
+    p_ci.add_argument("--candidates", default=None, help="Optional path to data/candidates_YYYY-MM-DD.json")
+    p_ci.add_argument("--state-file", default=None, help="Deduplication JSON path (default: data/intraday_alerts_state.json)")
+    p_ci.add_argument("--force", action="store_true", help="Notify even if already alerted today")
+    p_ci.add_argument("--dry-run", action="store_true", help="Format alerts without sending push/email notifications")
+    p_ci.set_defaults(func=cmd_check_intraday)
 
     p_sh = sub.add_parser("record-shadow", help="Record every screen candidate as a screen-alone baseline row")
     p_sh.add_argument("--candidates", required=True)

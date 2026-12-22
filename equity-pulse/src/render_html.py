@@ -535,6 +535,10 @@ def _render_card_html(c: dict[str, Any]) -> str:
                 f'({_esc(u0.get("expiry"))}) · Vol {int(u0.get("volume", 0)):,} / OI {int(u0.get("open_interest", 0)):,} '
                 f'({u0.get("vol_oi_ratio")}x)</div>'
             )
+        gex_note = ""
+        gex = opt.get("gex") or {}
+        if gex.get("available") and gex.get("summary"):
+            gex_note = f'<div class="opt-top">Dealer GEX: {_esc(gex["summary"])}</div>'
         options_html = (
             f'<div class="options-box">'
             f'<div class="opt-head"><span class="opt-title">Options Flow &amp; Chain</span>'
@@ -543,7 +547,7 @@ def _render_card_html(c: dict[str, Any]) -> str:
             f'Calls <strong>{int(opt.get("total_call_volume", 0)):,}</strong> / '
             f'Puts <strong>{int(opt.get("total_put_volume", 0)):,}</strong> · '
             f'ATM IV <strong>{iv_str}</strong> · Spread <strong>{spr_str}</strong></div>'
-            f'{unusual_note}</div>'
+            f'{unusual_note}{gex_note}</div>'
         )
     elif opt:
         # Plain words from the screen's own data, never the write-up's text (which can carry raw field names).

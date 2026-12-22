@@ -1047,8 +1047,17 @@ def build_portfolio_analysis(
             )
     for item in enriched:
         if item.get("is_option"):
-            exp_s = item.get("option_expiry")
-            item["expired_as_of_run_date"] = bool(exp_s and exp_s < run_day.isoformat())
+            exp_s = str(item.get("option_expiry") or "").strip()
+            exp_iso = None
+            if len(exp_s) == 10 and "/" in exp_s:
+                try:
+                    mo, da, yr = exp_s.split("/")
+                    exp_iso = f"{int(yr):04d}-{int(mo):02d}-{int(da):02d}"
+                except ValueError:
+                    exp_iso = None
+            elif len(exp_s) >= 10 and "-" in exp_s:
+                exp_iso = exp_s[:10]
+            item["expired_as_of_run_date"] = bool(exp_iso and exp_iso < run_day.isoformat())
             sym_orders = open_orders_by_sym.get(item["symbol"]) or []
             if sym_orders:
                 item["open_orders"] = sym_orders
@@ -1087,11 +1096,13 @@ def build_portfolio_analysis(
             has_opt = bool(opt.get("has_options"))
             item["options_flow"] = {
                 "has_options": has_opt,
+                "source": opt.get("source"),
                 "flow_bias": opt.get("flow_bias"),
                 "put_call_volume_ratio": opt.get("put_call_volume_ratio"),
                 "atm_iv": opt.get("atm_iv"),
                 "options_liquid": opt.get("options_liquid"),
                 "avg_atm_spread_pct": opt.get("avg_atm_spread_pct"),
+                "gex": opt.get("gex") or None,
             }
             if not has_opt:
                 item["optionable_lot_contracts"] = 0

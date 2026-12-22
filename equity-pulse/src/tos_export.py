@@ -76,6 +76,7 @@ def extract_tos_data(
                 continue
             meta = meta_by_key.get((sym, d, b)) or {}
             horizon = str(meta.get("horizon") or {1: "1-5d", 2: "2-8w", 3: "1-6m+", 4: "2-8w"}.get(b, ""))
+            gex = ((meta.get("options_flow") or {}).get("gex") or {})
             setups.append(
                 {
                     "ticker": sym,
@@ -89,6 +90,8 @@ def extract_tos_data(
                     "target_price": float(sig["target_price"]),
                     "reward_risk_ratio": float(sig["reward_risk_ratio"]),
                     "conviction": sig.get("conviction"),
+                    "call_wall": float(gex["call_wall"]) if gex.get("available") and gex.get("call_wall") is not None else None,
+                    "put_wall": float(gex["put_wall"]) if gex.get("available") and gex.get("put_wall") is not None else None,
                 }
             )
             seen_setup_syms.add(sym)
@@ -206,6 +209,8 @@ def render_thinkscript(data: dict[str, Any]) -> str:
     entry_lo = [(s["ticker"], s["entry_low"]) for s in setups]
     stop_lv = [(s["ticker"], s["stop_price"]) for s in setups]
     tgt_lv = [(s["ticker"], s["target_price"]) for s in setups]
+    call_walls = [(s["ticker"], s["call_wall"]) for s in setups if s.get("call_wall") is not None]
+    put_walls = [(s["ticker"], s["put_wall"]) for s in setups if s.get("put_wall") is not None]
 
     avg_cost = [(h["ticker"], h["avg_cost"]) for h in holdings if h.get("avg_cost") is not None]
     port_sup = [(h["ticker"], h["support_level"]) for h in holdings if h.get("support_level") is not None]
@@ -221,6 +226,7 @@ def render_thinkscript(data: dict[str, Any]) -> str:
         "declare upper;",
         "",
         "input showSetupCloud = yes;",
+        "input showGexWalls = yes;",
         "input showPortfolioLevels = yes;",
         "input showLabels = yes;",
         "",
@@ -240,6 +246,14 @@ def render_thinkscript(data: dict[str, Any]) -> str:
         "EP_Target.SetLineWeight(2);",
         "",
         "AddCloud(if showSetupCloud then EP_EntryHigh else Double.NaN, if showSetupCloud then EP_EntryLow else Double.NaN, Color.DARK_GREEN, Color.DARK_GREEN);",
+        "",
+        "# --- Dealer Gamma Walls (Schwab Live Options GEX) ---",
+        f"plot EP_CallWall = if showGexWalls then ({_ts_cond_chain(call_walls)}) else Double.NaN;",
+        f"plot EP_PutWall  = if showGexWalls then ({_ts_cond_chain(put_walls)}) else Double.NaN;",
+        "EP_CallWall.SetDefaultColor(Color.MAGENTA);",
+        "EP_CallWall.SetStyle(Curve.POINTS);",
+        "EP_PutWall.SetDefaultColor(Color.ORANGE);",
+        "EP_PutWall.SetStyle(Curve.POINTS);",
         "",
         "# --- Core Portfolio Holdings Levels (Avg Cost, Support, Resistance) ---",
         f"plot Port_AvgCost    = if showPortfolioLevels then ({_ts_cond_chain(avg_cost)}) else Double.NaN;",

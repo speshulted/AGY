@@ -124,6 +124,14 @@ def score_bucket_1(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
 
         levels = _build_levels("LONG", close, market.get("atr14"), cfg.min_reward_risk_ratio, market=market)
         if levels is not None:  # None: no reachable structure-anchored target at the minimum R:R
+            gex = options_flow.get("gex") or {}
+            cw = gex.get("call_wall")
+            if gex.get("available") and cw is not None and close < float(cw) < levels["target_price"]:
+                dist = (float(cw) - close) / close
+                if dist <= 0.025:
+                    warnings.append(
+                        f"CALL WALL RESISTANCE: Dealer Call Wall at ${float(cw):.2f} (+{dist * 100:.1f}%) sits directly overhead."
+                    )
             playbook = build_options_playbook(
                 "LONG",
                 "1-5d",
@@ -201,6 +209,14 @@ def score_bucket_1(record: dict[str, Any], cfg: UniverseConfig) -> list[dict[str
 
         levels = _build_levels("SHORT", close, market.get("atr14"), cfg.min_reward_risk_ratio, market=market)
         if levels is not None:  # None: no reachable structure-anchored target at the minimum R:R
+            gex = options_flow.get("gex") or {}
+            pw = gex.get("put_wall")
+            if gex.get("available") and pw is not None and levels["target_price"] < float(pw) < close:
+                dist = (close - float(pw)) / close
+                if dist <= 0.025:
+                    warnings.append(
+                        f"PUT WALL SUPPORT: Dealer Put Wall at ${float(pw):.2f} (-{dist * 100:.1f}%) sits directly below."
+                    )
             playbook = build_options_playbook(
                 "SHORT",
                 "1-5d",
