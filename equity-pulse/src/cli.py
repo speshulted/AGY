@@ -1320,6 +1320,22 @@ def cmd_check_intraday(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_cloud_daily(args: argparse.Namespace) -> int:
+    """Run the headless full multi-agent daily scan (GitHub Actions / cloud travel runner)."""
+    from src.cloud_runner import run_cloud_daily
+
+    res = run_cloud_daily(
+        run_date=args.date,
+        smoke=bool(args.smoke),
+        tickers=args.tickers,
+        dry_run_notify=bool(args.dry_run),
+        max_writeups=int(args.max_writeups),
+        max_workers=int(args.max_workers),
+    )
+    print(json.dumps(res, indent=2, default=str))
+    return 0 if res.get("ok") else 1
+
+
 def cmd_record_shadow(args: argparse.Namespace) -> int:
     """Write every screen candidate to the shadow tables (the screen-alone baseline the critic is judged against)."""
     payload = json.loads(Path(args.candidates).read_text(encoding="utf-8"))
@@ -1654,6 +1670,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_ci.add_argument("--force", action="store_true", help="Notify even if already alerted today")
     p_ci.add_argument("--dry-run", action="store_true", help="Format alerts without sending push/email notifications")
     p_ci.set_defaults(func=cmd_check_intraday)
+
+    p_cd = sub.add_parser("cloud-daily", help="Run full headless cloud multi-agent daily scan + Discord/mobile push")
+    p_cd.add_argument("--date", default=None, help="Run date YYYY-MM-DD (default: today)")
+    p_cd.add_argument("--smoke", action="store_true", help="Fast smoke run on sample tickers")
+    p_cd.add_argument("--tickers", default=None, help="Optional comma-separated ticker override")
+    p_cd.add_argument("--max-writeups", type=int, default=18, help="Max candidates analyzed by LLM (default 18)")
+    p_cd.add_argument("--max-workers", type=int, default=4, help="Parallel LLM analyst workers (default 4)")
+    p_cd.add_argument("--dry-run", action="store_true", help="Format mobile push without sending network webhooks")
+    p_cd.set_defaults(func=cmd_cloud_daily)
 
     p_sh = sub.add_parser("record-shadow", help="Record every screen candidate as a screen-alone baseline row")
     p_sh.add_argument("--candidates", required=True)

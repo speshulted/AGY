@@ -1,0 +1,46 @@
+name: Schwab Remote Re-Auth (Auto Issue Reply)
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: schwab-remote-reauth
+  cancel-in-progress: false
+
+jobs:
+  exchange-and-save:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >-
+      !github.event.issue.pull_request &&
+      contains(github.event.issue.title, '[schwab-reauth]') &&
+      github.actor == github.repository_owner &&
+      github.event.comment.user.login == github.repository_owner
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Exchange Schwab authorization code and update secret
+        working-directory: equity-pulse
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          COMMENT_AUTHOR: ${{ github.event.comment.user.login }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          SCHWAB_APP_KEY: ${{ secrets.SCHWAB_APP_KEY }}
+          SCHWAB_APP_SECRET: ${{ secrets.SCHWAB_APP_SECRET }}
+          SCHWAB_CALLBACK_URL: ${{ secrets.SCHWAB_CALLBACK_URL }}
+          EP_SECRETS_ADMIN_TOKEN: ${{ secrets.EP_SECRETS_ADMIN_TOKEN }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: python3 -m src.schwab_remote_reauth complete-from-comment

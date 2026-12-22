@@ -164,8 +164,11 @@ etf_sleeve:
       - EWZ
     commodities_bonds_income:
       - GLD
+      - IAU
       - SLV
+      - PPLT
       - GDX
+      - GDXJ
       - USO
       - UNG
       - DBA

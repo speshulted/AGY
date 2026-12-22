@@ -159,6 +159,30 @@ def _redact(text: str, secrets: list[str]) -> str:
     return re.sub(r"/bot[0-9]+:[A-Za-z0-9_-]+", "/bot***", text)
 
 
+def _split_discord_chunks(text: str, limit: int = 1950) -> list[str]:
+    """Split long text cleanly on line boundaries to fit Discord's 2,000-character message cap."""
+    s = (text or "").strip()
+    if not s:
+        return []
+    if len(s) <= limit:
+        return [s]
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    for line in s.splitlines():
+        add = len(line) + (1 if cur else 0)
+        if cur and cur_len + add > limit:
+            chunks.append("\n".join(cur))
+            cur = [line[:limit]]
+            cur_len = len(cur[0])
+        else:
+            cur.append(line[:limit])
+            cur_len += add
+    if cur:
+        chunks.append("\n".join(cur))
+    return chunks
+
+
 def _dispatch_channels(
     digest: str,
     *,
@@ -166,11 +190,20 @@ def _dispatch_channels(
     email_body: str,
     dry_run: bool = False,
     timeout: float = 10.0,
+    attachments: list[Path] | None = None,
 ) -> dict[str, Any]:
-    """Send digest to Discord/Slack/Telegram and full text to SMTP if configured."""
+    """Send digest to Discord/Slack/Telegram (with optional Discord file attachments) and full text to SMTP."""
     load_env()
+    valid_files = [Path(p) for p in (attachments or []) if p and Path(p).exists() and Path(p).is_file()]
     if dry_run:
-        return {"dry_run": True, "sent": [], "digest": digest, "email_subject": email_subject, "email_body": email_body}
+        return {
+            "dry_run": True,
+            "sent": [],
+            "digest": digest,
+            "email_subject": email_subject,
+            "email_body": email_body,
+            "attachments": [p.name for p in valid_files],
+        }
 
     sent: list[str] = []
     errors: list[str] = []
@@ -189,8 +222,30 @@ def _dispatch_channels(
     discord_url = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
     if discord_url:
         try:
-            r = requests.post(discord_url, json={"content": digest}, timeout=timeout)
-            r.raise_for_status()
+            chunks = _split_discord_chunks(digest, limit=1950) or ["Equity Pulse update"]
+            for idx, chunk in enumerate(chunks):
+                is_last = idx == len(chunks) - 1
+                if is_last and valid_files:
+                    handles = []
+                    try:
+                        files_payload = {}
+                        for f_i, fp in enumerate(valid_files[:4]):
+                            fh = fp.open("rb")
+                            handles.append(fh)
+                            files_payload[f"files[{f_i}]"] = (fp.name, fh)
+                        r = requests.post(
+                            discord_url,
+                            data={"payload_json": json.dumps({"content": chunk})},
+                            files=files_payload,
+                            timeout=max(timeout, 20.0),
+                        )
+                        r.raise_for_status()
+                    finally:
+                        for fh in handles:
+                            fh.close()
+                else:
+                    r = requests.post(discord_url, json={"content": chunk}, timeout=timeout)
+                    r.raise_for_status()
             sent.append("discord")
         except Exception as exc:
             errors.append(f"discord: {_redact(str(exc), secrets)}")
@@ -268,7 +323,19 @@ def send_notifications(
         alert_block = format_covered_call_alerts(ready_cc, as_of=stem, compact=False)
         email_body = f"{alert_block}\n\n---\n\n{text}"
 
-    res = _dispatch_channels(digest, email_subject=subject, email_body=email_body, dry_run=dry_run, timeout=timeout)
+    attachments: list[Path] = [Path(report_path)]
+    html_peer = Path(report_path).with_suffix(".html")
+    if html_peer.exists():
+        attachments.append(html_peer)
+
+    res = _dispatch_channels(
+        digest,
+        email_subject=subject,
+        email_body=email_body,
+        dry_run=dry_run,
+        timeout=timeout,
+        attachments=attachments,
+    )
     res["covered_call_alerts"] = len(ready_cc)
     if ready_cc:
         res["covered_call_symbols"] = [str(x.get("symbol") or "") for x in ready_cc]

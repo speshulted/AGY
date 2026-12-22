@@ -1,0 +1,587 @@
+"""Standalone cloud orchestrator for Equity Pulse (GitHub Actions / headless Linux/Windows).
+
+Mirrors `workflows/daily_scan.py` (Stage 1 -> Stage 2 AI Analysts + Portfolio Analyst ->
+Stage 2.5 Bull/Bear Debate -> Stage 3 Risk Critic -> Deterministic Repair & Validation ->
+Ledger -> ToS Export -> HTML -> Discord/Mobile Push) without requiring a local IDE or PC.
+
+Supports either Google Gemini (`GEMINI_API_KEY`) or Anthropic Claude (`ANTHROPIC_API_KEY`)
+using standard `requests` (zero extra SDK dependencies), with automatic graceful fallback
+to deterministic reports when no LLM key is configured. Strictly research-only.
+"""
+
+from __future__ import annotations
+
+import base64
+import concurrent.futures
+import datetime as dt
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Callable
+
+import requests
+
+from src.config import DATA_DIR, REPORTS_DIR, load_env
+
+DEFAULT_GEMINI_MODEL = "gemini-2.5-pro"
+DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-20250514"
+HORIZON = {1: "1-5d", 2: "2-8w", 3: "1-6m+", 4: "2-8w"}
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[1]
+
+
+def materialize_cloud_data_files(data_dir: Path | None = None) -> dict[str, bool]:
+    """Decode optional base64-encoded personal data files from environment secrets into `data/`.
+
+    Never prints or logs secret values. Used by GitHub Actions so personal portfolio CSVs and
+    Schwab OAuth tokens stay strictly out of Git commits.
+    """
+    target_dir = Path(data_dir or DATA_DIR)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    mapping = (
+        ("EP_POSITIONS_CSV_B64", "positions.csv", False),
+        ("EP_ORDERS_CSV_B64", "orders.csv", False),
+        ("EP_REMINDERS_JSON_B64", "reminders.json", False),
+        ("EP_SCHWAB_TOKENS_B64", "schwab_tokens.json", True),
+    )
+    written: dict[str, bool] = {}
+    for env_key, fname, restricted in mapping:
+        raw_b64 = os.environ.get(env_key, "").strip()
+        if not raw_b64:
+            written[fname] = False
+            continue
+        try:
+            decoded = base64.b64decode(raw_b64)
+            out_path = target_dir / fname
+            tmp = out_path.with_name(out_path.name + ".tmp")
+            tmp.write_bytes(decoded)
+            if restricted:
+                try:
+                    os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)
+                except OSError:
+                    pass
+            os.replace(tmp, out_path)
+            written[fname] = True
+        except Exception:
+            written[fname] = False
+    return written
+
+
+def detect_llm_provider() -> tuple[str | None, str | None, str | None]:
+    """Return `(provider, api_key, model_id)` from environment/`.env` (`gemini` or `anthropic`)."""
+    load_env()
+    pref = os.environ.get("EP_CLOUD_LLM_PROVIDER", "").strip().lower()
+    gem_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    ant_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    override_model = os.environ.get("EP_CLOUD_LLM_MODEL", "").strip()
+
+    if pref == "anthropic" and ant_key:
+        return "anthropic", ant_key, override_model or os.environ.get("ANTHROPIC_MODEL", "").strip() or DEFAULT_ANTHROPIC_MODEL
+    if pref == "gemini" and gem_key:
+        return "gemini", gem_key, override_model or os.environ.get("GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
+    if gem_key:
+        return "gemini", gem_key, override_model or os.environ.get("GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
+    if ant_key:
+        return "anthropic", ant_key, override_model or os.environ.get("ANTHROPIC_MODEL", "").strip() or DEFAULT_ANTHROPIC_MODEL
+    return None, None, None
+
+
+class CloudLlmClient:
+    """Minimal REST client for Gemini or Anthropic text generation (zero extra SDKs)."""
+
+    def __init__(
+        self,
+        provider: str,
+        api_key: str,
+        model: str,
+        *,
+        timeout: float = 120.0,
+        session: requests.Session | None = None,
+    ) -> None:
+        self.provider = provider
+        self.api_key = api_key
+        self.model = model
+        self.timeout = float(timeout)
+        self.session = session or requests.Session()
+
+    def generate(self, system_prompt: str, user_prompt: str, *, max_tokens: int = 4096) -> str:
+        if self.provider == "gemini":
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
+            body: dict[str, Any] = {
+                "system_instruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                "generationConfig": {"temperature": 0.2, "maxOutputTokens": int(max_tokens)},
+            }
+            resp = self.session.post(
+                url,
+                params={"key": self.api_key},
+                headers={"Content-Type": "application/json"},
+                json=body,
+                timeout=self.timeout,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            cands = data.get("candidates") or []
+            if not cands:
+                raise RuntimeError("Gemini returned no candidates")
+            parts = ((cands[0].get("content") or {}).get("parts") or [])
+            text = "".join(str(p.get("text") or "") for p in parts).strip()
+            if not text:
+                raise RuntimeError("Gemini returned empty text")
+            return text
+
+        if self.provider == "anthropic":
+            url = "https://api.anthropic.com/v1/messages"
+            body = {
+                "model": self.model,
+                "max_tokens": int(max_tokens),
+                "temperature": 0.2,
+                "system": system_prompt,
+                "messages": [{"role": "user", "content": user_prompt}],
+            }
+            resp = self.session.post(
+                url,
+                headers={
+                    "x-api-key": self.api_key,
+                    "anthropic-version": "2023-06-01",
+                    "content-type": "application/json",
+                },
+                json=body,
+                timeout=self.timeout,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            blocks = data.get("content") or []
+            text = "".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text").strip()
+            if not text:
+                raise RuntimeError("Anthropic returned empty text")
+            return text
+
+        raise ValueError(f"Unsupported LLM provider: {self.provider}")
+
+
+def _json_tail(text: str) -> dict[str, Any] | None:
+    for start in [m.start() for m in re.finditer(r"^\{", text, re.MULTILINE)][::-1]:
+        try:
+            obj = json.loads(text[start:])
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+def _run_cli(cli_args: list[Any], *, repo_root: Path, check: bool = True) -> tuple[int, str, str]:
+    proc = subprocess.run(
+        [sys.executable, "-m", "src.cli", *[str(a) for a in cli_args]],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    out = (proc.stdout or "").strip()
+    err = (proc.stderr or "").strip()
+    if proc.returncode != 0 and check:
+        raise RuntimeError(f"CLI {cli_args[0]} failed (exit {proc.returncode}): {(err or out)[-400:]}")
+    return proc.returncode, out, err
+
+
+def _plain_page(
+    run_date: str,
+    summary: str,
+    payload: dict[str, Any] | None = None,
+    portfolio_md: str | None = None,
+    assessment_md: str | None = None,
+    reminders_md: str | None = None,
+) -> str:
+    acc = (payload or {}).get("previous_day_accuracy") or {}
+    prior = acc.get("plain_english_summary") or "No prior-day recommendations were recorded."
+    parts = [
+        f"# Equity Pulse Daily Research Brief — {run_date}\n",
+        "## Plain-English Summary\n" + summary + "\n",
+        "## Prior-Day Recommendation Accuracy Review\n" + prior + "\n",
+    ]
+    if portfolio_md:
+        parts.append("## Portfolio Action Plan\n" + portfolio_md.strip() + "\n")
+    if assessment_md:
+        parts.append("## Performance Assessment\n" + assessment_md.strip() + "\n")
+    if reminders_md:
+        parts.append("## Scheduled Reminders\n" + reminders_md.strip() + "\n")
+    parts += [
+        "## Investing Recommendations (Long)\nNo Investing (Long) setups today.\n",
+        "## Short Recommendations\nNo Short setups today.\n",
+    ]
+    return "\n".join(parts)
+
+
+def _strip_code_fence(text: str) -> str:
+    s = text.strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```[a-zA-Z0-9_-]*\n", "", s, count=1)
+        s = re.sub(r"\n```\s*$", "", s)
+    return s.strip()
+
+
+def run_cloud_daily(
+    *,
+    run_date: str | None = None,
+    smoke: bool = False,
+    tickers: str | None = None,
+    dry_run_notify: bool = False,
+    max_writeups: int = 18,
+    max_workers: int = 4,
+    data_dir: Path | None = None,
+    reports_dir: Path | None = None,
+    llm_client: Any | None = None,
+    cli_runner: Callable[..., tuple[int, str, str]] | None = None,
+) -> dict[str, Any]:
+    """Execute the full Equity Pulse daily pipeline headlessly for cloud CI (GitHub Actions)."""
+    load_env()
+    repo = _repo_root()
+    date_str = run_date or dt.date.today().isoformat()
+    d_dir = Path(data_dir or DATA_DIR)
+    r_dir = Path(reports_dir or REPORTS_DIR)
+    r_dir.mkdir(parents=True, exist_ok=True)
+    work_dir = d_dir / "work" / date_str
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    materialized = materialize_cloud_data_files(d_dir)
+    runner = cli_runner or (lambda a, check=True: _run_cli(a, repo_root=repo, check=check))
+
+    provider, api_key, model_id = detect_llm_provider()
+    llm = llm_client
+    if llm is None and provider and api_key and model_id:
+        llm = CloudLlmClient(provider, api_key, model_id)
+    model_label = f"cloud-{provider}-{model_id}" if (llm is not None and provider) else "cloud-deterministic"
+
+    candidates_path = d_dir / f"candidates_{date_str}.json"
+    portfolio_csv = d_dir / "positions.csv"
+    orders_csv = d_dir / "orders.csv"
+    portfolio_json = d_dir / f"portfolio_{date_str}.json"
+    report_path = r_dir / f"{date_str}.md"
+    dry_args = ["--dry-run"] if dry_run_notify else []
+
+    # ---- Stage 1: Deterministic Grade, Ingest, Screen, Enrich, Sync, Portfolio ----
+    rc_g, _, _ = runner(["grade-ledger", "--date", date_str], check=False)
+    grade_failed = rc_g != 0
+
+    assessment_file = work_dir / "performance_assessment.md"
+    assessment_text = None
+    rc_a, a_out, _ = runner(["assess-performance", "--date", date_str, "--if-due", "--out-md", assessment_file], check=False)
+    a_res = _json_tail(a_out) if rc_a == 0 else None
+    if a_res and a_res.get("ran") and assessment_file.exists():
+        assessment_text = assessment_file.read_text(encoding="utf-8").strip()
+
+    ingest_args: list[Any] = ["ingest", "--date", date_str]
+    if smoke:
+        ingest_args.append("--smoke")
+    if tickers:
+        ingest_args += ["--tickers", tickers]
+    rc_i, i_out, i_err = runner(ingest_args, check=False)
+    stats = _json_tail(i_out) if rc_i == 0 else None
+    outage = None
+    if rc_i != 0 or not stats:
+        outage = f"ingest failed ({(i_err or i_out)[-200:]})"
+    else:
+        uni, wb = stats.get("universe_scanned"), stats.get("pass1_ohlcv_loaded")
+        if not uni or wb is None or float(wb) / float(uni) < 0.5:
+            outage = f"only {wb} of {uni} stocks got prices"
+
+    if outage:
+        report_path.write_text(
+            _plain_page(date_str, f"Today's market data could not be loaded ({outage}), so there is no research brief today."),
+            encoding="utf-8",
+        )
+        runner(["render-html", "--report", report_path, "--banner", f"Data feed outage on {date_str}: {outage}."], check=False)
+        runner(["notify", "--report", report_path, *dry_args], check=False)
+        return {"ok": False, "outcome": "outage", "outage": outage, "report_path": str(report_path)}
+
+    runner(["screen", "--date", date_str], check=True)
+    runner(["enrich", "--candidates", candidates_path, "--only-if-missing", "--budget-sec", 600], check=False)
+    runner(["record-shadow", "--candidates", candidates_path, "--date", date_str], check=False)
+
+    # Read-only Schwab live account sync (non-fatal if 7-day token expired while traveling)
+    if (d_dir / "schwab_tokens.json").exists():
+        runner(["schwab-sync", "--positions", portfolio_csv, "--orders", orders_csv], check=False)
+
+    portfolio_fallback_md = work_dir / "portfolio_fallback.md"
+    has_portfolio = False
+    if portfolio_csv.exists():
+        p_cmd: list[Any] = [
+            "analyze-portfolio", "--date", date_str, "--positions", portfolio_csv,
+            "--candidates", candidates_path, "--output", portfolio_json, "--write-markdown", portfolio_fallback_md,
+        ]
+        if orders_csv.exists():
+            p_cmd += ["--orders", orders_csv]
+        rc_p, _, _ = runner(p_cmd, check=False)
+        has_portfolio = rc_p == 0 and portfolio_json.exists()
+
+    guard_cmd: list[Any] = ["portfolio-guard", "--candidates", candidates_path]
+    if has_portfolio:
+        guard_cmd += ["--portfolio", portfolio_json]
+    runner(guard_cmd, check=False)
+
+    reminders_file = work_dir / "scheduled_reminders.md"
+    reminders_text = None
+    rem_cmd: list[Any] = ["reminders", "check-due", "--date", date_str, "--out-md", reminders_file, "--mark-triggered"]
+    if has_portfolio:
+        rem_cmd += ["--portfolio", portfolio_json]
+    rc_r, r_out, _ = runner(rem_cmd, check=False)
+    r_res = _json_tail(r_out) if rc_r == 0 else None
+    if r_res and r_res.get("due_count") and reminders_file.exists():
+        reminders_text = reminders_file.read_text(encoding="utf-8").strip()
+
+    schwab_reauth_md = work_dir / "schwab_reauth.md"
+    in_github_actions = bool(os.environ.get("GITHUB_REPOSITORY", "").strip())
+    sr_cmd: list[Any] = ["schwab-reauth-check", "--out-md", schwab_reauth_md, *dry_args]
+    if not in_github_actions:
+        sr_cmd.append("--notify")
+    rc_sr, sr_out, _ = runner(sr_cmd, check=False)
+    sr_res = _json_tail(sr_out) if rc_sr == 0 else None
+    if in_github_actions:
+        try:
+            from src.schwab_remote_reauth import trigger_if_due
+
+            trigger_if_due(
+                token_path=d_dir / "schwab_tokens.json",
+                state_path=d_dir / "schwab_reauth_alert_state.json",
+                dry_run=dry_run_notify,
+            )
+        except Exception:
+            pass
+    if sr_res and sr_res.get("reauth_needed") and schwab_reauth_md.exists():
+        sr_txt = schwab_reauth_md.read_text(encoding="utf-8").strip()
+        if sr_txt:
+            reminders_text = (reminders_text + "\n" + sr_txt) if reminders_text else sr_txt
+            reminders_file.write_text(reminders_text + "\n", encoding="utf-8")
+
+    payload = json.loads(candidates_path.read_text(encoding="utf-8"))
+    cands = [c for k in ("bucket_1", "bucket_2", "bucket_3", "bucket_4") for c in (payload.get("buckets", {}).get(k) or [])]
+    ordered = sorted(cands, key=lambda c: -float(c.get("score") or 0.0))
+    written, over = ordered[:max_writeups], ordered[max_writeups:]
+    port_args = ["--portfolio", portfolio_json] if has_portfolio else []
+
+    specs_dir = repo / ".agents" / "agents"
+    rules_text = (repo / ".agents" / "AGENTS.md").read_text(encoding="utf-8")
+    llm_calls = 0
+    critic_skipped = False
+
+    # Helper to load agent spec cleanly
+    def _spec(name: str) -> str:
+        return (specs_dir / name).read_text(encoding="utf-8")
+
+    # Portfolio Analyst pass (AI if key configured, else deterministic fallback)
+    port_text = portfolio_fallback_md.read_text(encoding="utf-8").strip() if portfolio_fallback_md.exists() else None
+    if has_portfolio and llm is not None:
+        try:
+            port_data = json.loads(portfolio_json.read_text(encoding="utf-8"))
+            brief_in = {
+                "run_date": date_str,
+                "macro": payload.get("macro"),
+                "portfolio": {
+                    k: port_data[k]
+                    for k in ("account_label", "csv_as_of", "orders_source", "taxable_account", "core_min_usd", "summary",
+                              "risk_diagnostics", "core_positions", "small_cleanup_groups")
+                    if k in port_data
+                },
+            }
+            ai_port = llm.generate(
+                _spec("portfolio-analyst.md") + "\n\n" + rules_text,
+                "Return the Markdown body for `## Portfolio Action Plan` (no `#`, `##`, or `###` headings).\n\n```json\n"
+                + json.dumps(brief_in, indent=2, default=str) + "\n```",
+                max_tokens=3000,
+            )
+            llm_calls += 1
+            if ai_port and ai_port.strip():
+                port_text = _strip_code_fence(ai_port)
+        except Exception:
+            pass
+
+    if not written:
+        report_path.write_text(
+            _plain_page(date_str, "No stocks passed today's screen, so there are no new research ideas today.",
+                        payload, port_text, assessment_text, reminders_text),
+            encoding="utf-8",
+        )
+        runner(["validate-report", "--report", report_path, "--candidates", candidates_path], check=False)
+        runner(["export-tos", "--report", report_path, "--candidates", candidates_path, *port_args, "--output-dir", r_dir], check=False)
+        runner(["render-html", "--report", report_path, "--candidates", candidates_path, *port_args], check=False)
+        runner(["notify", "--report", report_path, *port_args, *dry_args], check=False)
+        return {"ok": True, "outcome": "screen_empty", "cards": 0, "llm_calls": llm_calls, "materialized": materialized, "report_path": str(report_path)}
+
+    if llm is None:
+        # Deterministic fallback when no LLM API key is provided in GitHub Secrets
+        from src.cli import _render_sample_report
+
+        critic_skipped = True
+        report_path.write_text(_render_sample_report(payload), encoding="utf-8")
+        portfolio_file = work_dir / "portfolio_action_plan.md"
+        if port_text:
+            portfolio_file.write_text(port_text, encoding="utf-8")
+        rep_args: list[Any] = ["repair-report", "--report", report_path, "--candidates", candidates_path]
+        if port_text:
+            rep_args += ["--portfolio-file", portfolio_file]
+        if assessment_text:
+            rep_args += ["--assessment-file", assessment_file]
+        if reminders_text:
+            rep_args += ["--reminders-file", reminders_file]
+        runner(rep_args, check=False)
+        _, v_out, _ = runner(["validate-report", "--report", report_path, "--candidates", candidates_path], check=False)
+        v_res = _json_tail(v_out) or {"ok": False, "cards_checked": 0}
+        cards = int(v_res.get("cards_checked") or 0)
+    else:
+        # ---- Stage 2: Parallel AI Analyst Passes ----
+        def _run_analyst(c: dict[str, Any]) -> tuple[dict[str, Any], bool, str]:
+            b = int(c["bucket"])
+            spec_name = "etf-macro-analyst.md" if b == 4 else ("forensic-fundamental-analyst.md" if b == 3 else "catalyst-swing-analyst.md")
+            hz = c.get("horizon") or HORIZON[b]
+            one = {"run_date": payload.get("run_date"), "macro": payload.get("macro"), "buckets": {f"bucket_{b}": [c]}}
+            user_p = (
+                f"Research ONE candidate: {c['ticker']} ({c['direction']}, Bucket {b}, {hz}).\n"
+                "Return your `#### Evidence — TICKER` section followed by the card (or `DROPPED: TICKER — reason`).\n\n"
+                "# candidates JSON\n```json\n" + json.dumps(one, indent=2, default=str) + "\n```"
+            )
+            try:
+                txt = llm.generate(_spec(spec_name) + "\n\n" + rules_text, user_p, max_tokens=2000)
+                return c, bool(txt and txt.strip()), _strip_code_fence(txt)
+            except Exception:
+                return c, False, ""
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as ex:
+            outs = list(ex.map(_run_analyst, written))
+        llm_calls += len(written)
+        good = [(c, t) for c, ok, t in outs if ok]
+        failed = [c for c, ok, _ in outs if not ok]
+
+        # ---- Stage 2.5: Structured Bull/Bear Debate ----
+        debate_targets = [(c, t) for c, t in good if "### [" in t]
+        debate_spec = _spec("devil-advocate-debater.md") + "\n\n" + rules_text
+
+        def _run_debater(pair: tuple[dict[str, Any], str]) -> tuple[int, str]:
+            c, atext = pair
+            side_role = "Bear Prosecutor" if str(c.get("direction", "")).upper() == "LONG" else "Bull Defender"
+            b = int(c["bucket"])
+            one = {"run_date": payload.get("run_date"), "macro": payload.get("macro"), "buckets": {f"bucket_{b}": [c]}}
+            up = (
+                f"Act as the {side_role} against the analyst draft for {c['ticker']} ({c['direction']}, Bucket {b}).\n\n"
+                "# Analyst Draft\n" + atext + "\n\n# Candidate JSON\n```json\n" + json.dumps(one, indent=2, default=str) + "\n```"
+            )
+            try:
+                return id(c), _strip_code_fence(llm.generate(debate_spec, up, max_tokens=900))
+            except Exception:
+                return id(c), ""
+
+        debate_by_id: dict[int, str] = {}
+        if debate_targets:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as ex:
+                for cid, dtxt in ex.map(_run_debater, debate_targets):
+                    if dtxt:
+                        debate_by_id[cid] = dtxt
+            llm_calls += len(debate_targets)
+
+        # ---- Stage 3: Adversarial Risk Critic ----
+        parts = ["# Analyst write-ups and Stage 2.5 Adversarial Debates\n"]
+        for c, t in good:
+            b_i = int(c["bucket"])
+            who = "ETF & Multi-Asset Analyst" if b_i == 4 else ("Forensic Fundamental Analyst" if b_i == 3 else "Catalyst & Swing Analyst")
+            dtxt = debate_by_id.get(id(c), "")
+            parts.append(f"\n## {c['ticker']} ({c['direction']}, Bucket {c['bucket']}) — {who}\n{t}\n" + (f"\n{dtxt}\n" if dtxt else ""))
+        writeups = "".join(parts)
+
+        critic_sys = _spec("risk-critic.md") + "\n\n" + rules_text
+        critic_user = (
+            f"Write the complete daily research brief for {date_str} in the exact Markdown format required. "
+            "Output ONLY the Markdown brief (no preamble or code fences). Do not write Ref Price or Entry Zone lines; "
+            "the program inserts them.\n\n# Candidates JSON\n```json\n"
+            + json.dumps(payload, indent=2, default=str) + "\n```\n\n" + writeups
+        )
+        portfolio_file = work_dir / "portfolio_action_plan.md"
+        if port_text:
+            portfolio_file.write_text(port_text, encoding="utf-8")
+        rejected_lines = [f"{c['ticker']} (Bucket {c['bucket']}): analyst pass failed." for c in failed] + [
+            f"{c['ticker']} (Bucket {c['bucket']}): over daily write-up cap." for c in over
+        ]
+
+        def _repair_val() -> tuple[bool, dict[str, Any]]:
+            rep_args: list[Any] = ["repair-report", "--report", report_path, "--candidates", candidates_path]
+            for ln in rejected_lines:
+                rep_args += ["--rejected", ln]
+            if port_text:
+                rep_args += ["--portfolio-file", portfolio_file]
+            if assessment_text:
+                rep_args += ["--assessment-file", assessment_file]
+            if reminders_text:
+                rep_args += ["--reminders-file", reminders_file]
+            runner(rep_args, check=False)
+            rc_v, v_out, _ = runner(["validate-report", "--report", report_path, "--candidates", candidates_path], check=False)
+            return rc_v == 0, (_json_tail(v_out) or {"ok": False, "cards_checked": 0, "errors": ["validator failed"]})
+
+        ok_val, v_res = False, {}
+        try:
+            draft = _strip_code_fence(llm.generate(critic_sys, critic_user, max_tokens=6000))
+            llm_calls += 1
+            report_path.write_text(draft + "\n", encoding="utf-8")
+            ok_val, v_res = _repair_val()
+            if not ok_val:
+                errs = "\n".join(f"- {e}" for e in v_res.get("errors", []))
+                fixed = _strip_code_fence(
+                    llm.generate(
+                        critic_sys,
+                        f"Fix these validator errors and return ONLY the corrected full Markdown brief:\n{errs}\n\n{draft}",
+                        max_tokens=6000,
+                    )
+                )
+                llm_calls += 1
+                report_path.write_text(fixed + "\n", encoding="utf-8")
+                ok_val, v_res = _repair_val()
+        except Exception:
+            ok_val = False
+
+        if not ok_val:
+            critic_skipped = True
+            report_path.write_text(
+                _plain_page(date_str, "Cloud critic step did not validate cleanly; showing portfolio and regime summary.",
+                            payload, port_text, assessment_text, reminders_text),
+                encoding="utf-8",
+            )
+            ok_val, v_res = _repair_val()
+
+        cards = int(v_res.get("cards_checked") or 0)
+
+    if cards:
+        runner(["record-ledger", "--report", report_path, "--candidates", candidates_path, "--date", date_str, "--model-id", model_label], check=False)
+
+    runner(["export-tos", "--report", report_path, "--candidates", candidates_path, *port_args, "--output-dir", r_dir], check=False)
+    banner_args = ["--banner", "Cloud runner used fallback mode today (no AI critic review)."] if critic_skipped else []
+    runner(["render-html", "--report", report_path, "--candidates", candidates_path, *port_args, *banner_args], check=False)
+    runner(["mark-closes-reported", "--candidates", candidates_path, "--date", date_str], check=False)
+    runner([
+        "log-run", "--date", date_str, "--outcome", "brief" if cards else "all_rejected",
+        "--model-id", model_label, "--universe", stats.get("universe_scanned") or 0,
+        "--with-bars", stats.get("pass1_ohlcv_loaded") or 0, "--candidates-count", len(cands),
+        "--cards", cards, "--calls", llm_calls,
+        *(["--critic-skipped"] if critic_skipped else []),
+        *(["--grade-failed"] if grade_failed else []),
+    ], check=False)
+    _, n_out, _ = runner(["notify", "--report", report_path, *port_args, *dry_args], check=False)
+
+    return {
+        "ok": True,
+        "run_date": date_str,
+        "outcome": "brief" if cards else "all_rejected",
+        "cards": cards,
+        "llm_provider": provider,
+        "llm_model": model_id,
+        "llm_calls": llm_calls,
+        "critic_skipped": critic_skipped,
+        "materialized": materialized,
+        "report_path": str(report_path),
+        "notify": _json_tail(n_out),
+    }

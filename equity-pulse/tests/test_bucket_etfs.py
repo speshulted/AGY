@@ -81,7 +81,7 @@ def test_config_loads_all_five_etf_categories() -> None:
         "tactical_leveraged",
     } <= set(cfg.etf_universe.keys())
     all_t = set(cfg.all_etf_tickers)
-    assert {"XLK", "SPY", "GLD", "TLT", "IBIT", "SQQQ", "TQQQ"} <= all_t
+    assert {"XLK", "SPY", "GLD", "IAU", "PPLT", "GDX", "GDXJ", "TLT", "IBIT", "SQQQ", "TQQQ"} <= all_t
     assert not (all_t & cfg.do_not_trade)
 
 

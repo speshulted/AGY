@@ -1,0 +1,96 @@
+name: Equity Pulse Daily Cloud Brief
+
+on:
+  schedule:
+    # 8:00 AM EST (13:00 UTC) Monday-Friday; adjust to 0 12 * * 1-5 during EDT if desired
+    - cron: '0 13 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      smoke:
+        description: 'Fast smoke run on sample tickers (true/false)'
+        required: false
+        default: 'false'
+        type: boolean
+      dry_run:
+        description: 'Skip sending Discord webhook (true/false)'
+        required: false
+        default: 'false'
+        type: boolean
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: equity-pulse-daily
+  cancel-in-progress: false
+
+jobs:
+  daily-brief:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: equity-pulse/requirements.txt
+
+      - name: Install dependencies
+        working-directory: equity-pulse
+        run: python -m pip install -r requirements.txt
+
+      - name: Restore persistent Equity Pulse ledger and state cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            equity-pulse/data/signal_ledger.db
+            equity-pulse/data/runs.jsonl
+            equity-pulse/data/setups.jsonl
+            equity-pulse/data/assessment_checkpoints.json
+            equity-pulse/data/covered_call_alerts_state.json
+            equity-pulse/data/intraday_alerts_state.json
+            equity-pulse/data/schwab_reauth_alert_state.json
+            equity-pulse/data/sec_ticker_map.json
+            equity-pulse/data/sec_ftd
+            equity-pulse/data/finra_ats
+          key: ep-state-${{ github.run_id }}
+          restore-keys: |
+            ep-state-
+
+      - name: Run full Equity Pulse cloud daily scan and send Discord brief
+        working-directory: equity-pulse
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+          FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
+          FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          EP_CLOUD_LLM_MODEL: ${{ secrets.EP_CLOUD_LLM_MODEL }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          SCHWAB_APP_KEY: ${{ secrets.SCHWAB_APP_KEY }}
+          SCHWAB_APP_SECRET: ${{ secrets.SCHWAB_APP_SECRET }}
+          SCHWAB_CALLBACK_URL: ${{ secrets.SCHWAB_CALLBACK_URL }}
+          EP_POSITIONS_CSV_B64: ${{ secrets.EP_POSITIONS_CSV_B64 }}
+          EP_ORDERS_CSV_B64: ${{ secrets.EP_ORDERS_CSV_B64 }}
+          EP_REMINDERS_JSON_B64: ${{ secrets.EP_REMINDERS_JSON_B64 }}
+          EP_SCHWAB_TOKENS_B64: ${{ secrets.EP_SCHWAB_TOKENS_B64 }}
+          INPUT_SMOKE: ${{ inputs.smoke }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          ARGS=""
+          if [ "$INPUT_SMOKE" = "true" ]; then
+            ARGS="$ARGS --smoke"
+          fi
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            ARGS="$ARGS --dry-run"
+          fi
+          python -m src.cli cloud-daily $ARGS

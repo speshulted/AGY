@@ -17,7 +17,7 @@ from src.config import UniverseConfig
 from src.ingest.options_flow import build_options_playbook
 from src.screener.levels import build_levels
 
-DEFENSIVE_ETFS = frozenset({"GLD", "SLV", "GDX", "TLT", "IEF", "SHY", "SGOV", "TIP", "XLP", "XLU", "XLV", "DBA"})
+DEFENSIVE_ETFS = frozenset({"GLD", "IAU", "SLV", "PPLT", "GDX", "GDXJ", "TLT", "IEF", "SHY", "SGOV", "TIP", "XLP", "XLU", "XLV", "DBA"})
 INVERSE_TACTICAL_ETFS = frozenset({"SQQQ", "SPXS", "SOXS", "TZA", "TBT", "UVXY"})
 
 CATEGORY_LABELS = {

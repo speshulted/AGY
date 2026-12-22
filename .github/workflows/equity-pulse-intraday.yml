@@ -1,0 +1,81 @@
+name: Equity Pulse Intraday Covered-Call & Setup Alerts
+
+on:
+  schedule:
+    # 10:15 AM and 2:15 PM EST (15:15 & 19:15 UTC) Monday-Friday
+    - cron: '15 15,19 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Skip sending Discord webhook (true/false)'
+        required: false
+        default: 'false'
+        type: boolean
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: equity-pulse-intraday
+  cancel-in-progress: false
+
+jobs:
+  intraday-alerts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: equity-pulse/requirements.txt
+
+      - name: Install dependencies
+        working-directory: equity-pulse
+        run: python -m pip install -r requirements.txt
+
+      - name: Restore Equity Pulse alert deduplication state
+        uses: actions/cache@v4
+        with:
+          path: |
+            equity-pulse/data/covered_call_alerts_state.json
+            equity-pulse/data/intraday_alerts_state.json
+            equity-pulse/data/schwab_reauth_alert_state.json
+          key: ep-intraday-${{ github.run_id }}
+          restore-keys: |
+            ep-intraday-
+
+      - name: Sync read-only Schwab data and check covered-call timing
+        working-directory: equity-pulse
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          SCHWAB_APP_KEY: ${{ secrets.SCHWAB_APP_KEY }}
+          SCHWAB_APP_SECRET: ${{ secrets.SCHWAB_APP_SECRET }}
+          SCHWAB_CALLBACK_URL: ${{ secrets.SCHWAB_CALLBACK_URL }}
+          EP_POSITIONS_CSV_B64: ${{ secrets.EP_POSITIONS_CSV_B64 }}
+          EP_ORDERS_CSV_B64: ${{ secrets.EP_ORDERS_CSV_B64 }}
+          EP_SCHWAB_TOKENS_B64: ${{ secrets.EP_SCHWAB_TOKENS_B64 }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          DRY=""
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            DRY="--dry-run"
+          fi
+          python -c "from src.cloud_runner import materialize_cloud_data_files; materialize_cloud_data_files()"
+          python -m src.schwab_remote_reauth trigger-if-due $DRY || true
+          if [ -f data/schwab_tokens.json ]; then
+            python -m src.cli schwab-sync || true
+          fi
+          if [ -f data/positions.csv ]; then
+            python -m src.cli check-covered-calls $DRY
+          fi
