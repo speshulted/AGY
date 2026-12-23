@@ -35,7 +35,8 @@ DEFAULT_GEMINI_MODEL = "gemini-3.5-flash"
 DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-20250514"
 DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
 DEFAULT_OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct:free"
-DEFAULT_GITHUB_MODELS_MODEL = "Llama-3.3-70B-Instruct"
+DEFAULT_GITHUB_MODELS_MODEL = "meta/llama-3.3-70b-instruct"
+GITHUB_MODELS_CHAT_URL = "https://models.github.ai/inference/chat/completions"
 HORIZON = {1: "1-5d", 2: "2-8w", 3: "1-6m+", 4: "2-8w"}
 _QUOTA_EXHAUSTED_MARKERS = (
     "exceeded your current quota",
@@ -89,7 +90,7 @@ def estimate_llm_cost_usd(
 
     if prov == "openai_compat":
         # Open-weight / local Ollama / GitHub Models / OpenRouter :free endpoints bill $0; hosted Groq Llama ~ $0.59/$0.79
-        if ":free" in low or "ollama" in low or "local" in low:
+        if ":free" in low or "ollama" in low or "local" in low or low.startswith("meta/") or low.startswith("deepseek/"):
             return 0.0
         in_rate, out_rate = 0.59, 0.79
         uncached_in = max(0, in_tok - cached_tok)
@@ -177,7 +178,7 @@ def detect_fallback_llm_config() -> dict[str, str] | None:
     gh_enabled = os.environ.get("EP_ENABLE_GITHUB_MODELS_FALLBACK", "").strip().lower() in ("1", "true", "yes", "on")
     if gh_enabled and gh_token:
         return {
-            "url": "https://models.inference.ai.azure.com/chat/completions",
+            "url": GITHUB_MODELS_CHAT_URL,
             "api_key": gh_token,
             "model": os.environ.get("EP_GITHUB_MODELS_MODEL", "").strip() or DEFAULT_GITHUB_MODELS_MODEL,
         }

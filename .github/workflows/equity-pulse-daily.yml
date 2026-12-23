@@ -30,6 +30,10 @@ jobs:
   daily-brief:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      issues: write
+      models: read
     outputs:
       should_run: ${{ steps.gate.outputs.should_run }}
     steps:
@@ -127,7 +131,7 @@ jobs:
           EP_FALLBACK_LLM_URL: ${{ vars.EP_FALLBACK_LLM_URL }}
           EP_FALLBACK_LLM_MODEL: ${{ vars.EP_FALLBACK_LLM_MODEL }}
           EP_FALLBACK_LLM_API_KEY: ${{ secrets.EP_FALLBACK_LLM_API_KEY }}
-          EP_ENABLE_GITHUB_MODELS_FALLBACK: ${{ vars.EP_ENABLE_GITHUB_MODELS_FALLBACK || '0' }}
+          EP_ENABLE_GITHUB_MODELS_FALLBACK: ${{ vars.EP_ENABLE_GITHUB_MODELS_FALLBACK || '1' }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           SCHWAB_APP_KEY: ${{ secrets.SCHWAB_APP_KEY }}
           SCHWAB_APP_SECRET: ${{ secrets.SCHWAB_APP_SECRET }}

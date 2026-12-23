@@ -735,6 +735,16 @@ def test_gemini_429_quota_circuit_breaker_and_open_weight_fallback(monkeypatch) 
     fb = detect_fallback_llm_config()
     assert fb is not None and "groq.com" in fb["url"] and fb["api_key"] == "GROQ_TEST_KEY"
 
+    # Also verify native GitHub Models ($0 via GITHUB_TOKEN + models: read) fallback detection
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setenv("GITHUB_TOKEN", "GH_TEST_TOKEN")
+    monkeypatch.setenv("EP_ENABLE_GITHUB_MODELS_FALLBACK", "1")
+    gh_fb = detect_fallback_llm_config()
+    assert gh_fb is not None and gh_fb["url"] == "https://models.github.ai/inference/chat/completions"
+    assert gh_fb["model"] == "meta/llama-3.3-70b-instruct" and gh_fb["api_key"] == "GH_TEST_TOKEN"
+    assert estimate_llm_cost_usd("openai_compat", gh_fb["model"], input_tokens=50_000, output_tokens=5_000) == 0.0
+
     sleeps: list[float] = []
     posts: list[str] = []
 
