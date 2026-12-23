@@ -109,11 +109,11 @@ def fetch_macro_context(
                 vix = _fetch_fred_latest("VIXCLS", fred_key)
                 vix_source = "FRED VIXCLS" if vix is not None else None
             except Exception as exc:
-                notes.append(f"FRED VIXCLS unavailable: {exc}")
+                notes.append(f"FRED VIXCLS unavailable: {type(exc).__name__}")
         try:
             dgs10 = _fetch_fred_latest("DGS10", fred_key)
         except Exception as exc:
-            notes.append(f"FRED DGS10 unavailable: {exc}")
+            notes.append(f"FRED DGS10 unavailable: {type(exc).__name__}")
     else:
         notes.append("FRED_API_KEY not set; no 10-year yield.")
     if vix is None:

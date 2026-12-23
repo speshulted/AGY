@@ -182,3 +182,25 @@ def test_github_actions_workflows_valid_and_least_privilege() -> None:
     job_if = str((rdoc.get("jobs") or {}).get("exchange-and-save", {}).get("if") or "")
     assert "github.repository_owner" in job_if
     assert "[schwab-reauth]" in job_if
+
+
+def test_fred_error_notes_redact_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """FRED network exceptions often embed api_key=... in str(exc); notes must log only type(exc).__name__."""
+    import datetime as dt
+    from src.ingest import macro_earnings
+
+    secret = "super-secret-fred-key-12345"
+    monkeypatch.setenv("FRED_API_KEY", secret)
+    monkeypatch.setattr(macro_earnings, "load_env", lambda: None)
+
+    def _boom(series_id: str, api_key: str, timeout: float = 10.0) -> float | None:
+        raise ConnectionError(f"GET https://api.stlouisfed.org/fred?series_id={series_id}&api_key={api_key}")
+
+    monkeypatch.setattr(macro_earnings, "_fetch_fred_latest", _boom)
+    ctx = macro_earnings.fetch_macro_context(dt.date(2026, 12, 22), vix_fetcher=lambda: (None, None))
+    joined = " | ".join(ctx.notes)
+    assert secret not in joined
+    assert "api_key=" not in joined
+    assert "FRED VIXCLS unavailable: ConnectionError" in joined
+    assert "FRED DGS10 unavailable: ConnectionError" in joined
+
