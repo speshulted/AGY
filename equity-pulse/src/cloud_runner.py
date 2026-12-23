@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures
+import copy
 import datetime as dt
 import json
 import os
@@ -20,6 +21,7 @@ import re
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -31,6 +33,104 @@ from src.config import DATA_DIR, REPORTS_DIR, load_env
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash"
 DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-20250514"
 HORIZON = {1: "1-5d", 2: "2-8w", 3: "1-6m+", 4: "2-8w"}
+
+
+def estimate_llm_cost_usd(
+    provider: str,
+    model: str,
+    *,
+    input_tokens: int,
+    output_tokens: int,
+    cached_tokens: int = 0,
+    thought_tokens: int = 0,
+    cache_creation_tokens: int = 0,
+) -> float:
+    """Estimate USD spend from API token counts using conservative per-1M public rates."""
+    prov = (provider or "").lower()
+    low = (model or "").lower()
+    in_tok = max(0, int(input_tokens))
+    out_tok = max(0, int(output_tokens))
+    cached_tok = max(0, int(cached_tokens))
+    thought_tok = max(0, int(thought_tokens))
+    cache_write_tok = max(0, int(cache_creation_tokens))
+
+    if prov == "anthropic":
+        if "opus" in low:
+            in_rate, out_rate = 15.0, 75.0
+        elif "haiku" in low:
+            in_rate, out_rate = 0.80, 4.00
+        else:
+            in_rate, out_rate = 3.00, 15.00
+        uncached_in = max(0, in_tok - cached_tok - cache_write_tok)
+        cost = (
+            uncached_in * in_rate
+            + cache_write_tok * in_rate * 1.25
+            + cached_tok * in_rate * 0.10
+            + out_tok * out_rate
+        ) / 1_000_000.0
+        return round(cost, 6)
+
+    # Gemini (promptTokenCount includes cachedContentTokenCount; thoughts bill at output rate)
+    if "lite" in low:
+        in_rate, out_rate = 0.10, 0.40
+    elif "pro" in low:
+        in_rate, out_rate = 1.25, 10.00
+    else:
+        in_rate, out_rate = 0.30, 2.50
+    uncached_in = max(0, in_tok - cached_tok)
+    cost = (
+        uncached_in * in_rate
+        + cached_tok * in_rate * 0.25
+        + (out_tok + thought_tok) * out_rate
+    ) / 1_000_000.0
+    return round(cost, 6)
+
+
+def compact_candidate_for_llm(cand: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of one candidate safe for LLM prompts with raw `chain_quotes` stripped."""
+    trimmed = copy.deepcopy(cand)
+    opt = trimmed.get("options_flow")
+    if isinstance(opt, dict):
+        opt.pop("chain_quotes", None)
+    return trimmed
+
+
+def compact_portfolio_for_llm(brief_in: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of the portfolio brief input with raw `chain_quotes` stripped from positions."""
+    trimmed = copy.deepcopy(brief_in)
+    port = trimmed.get("portfolio")
+    if isinstance(port, dict):
+        for pos in port.get("core_positions") or []:
+            if isinstance(pos, dict) and isinstance(pos.get("options_flow"), dict):
+                pos["options_flow"].pop("chain_quotes", None)
+    return trimmed
+
+
+def compact_critic_payload(payload: dict[str, Any], keep_ids: set[int]) -> dict[str, Any]:
+    """Build the trimmed Stage 3 critic view: only written-up candidates, no raw `chain_quotes`,
+    and scorecard fields that judge shorts against holding IWM removed."""
+    buckets = {
+        k: [compact_candidate_for_llm(c) for c in (v or []) if id(c) in keep_ids]
+        for k, v in (payload.get("buckets") or {}).items()
+    }
+    view = dict(payload, buckets=buckets)
+    sc = copy.deepcopy(view.get("scorecard") or {})
+    for entry in (sc.get("buckets") or {}).values():
+        if isinstance(entry, dict):
+            for k in ("pct_beat", "n_beat", "mean_excess"):
+                entry.pop(k, None)
+            if isinstance(entry.get("short"), dict):
+                entry["short"].pop("mean", None)
+            cur = entry.get("current_setup")
+            if isinstance(cur, dict):
+                entry["current_setup"] = {k: cur.get(k) for k in ("since", "since_text") if k in cur}
+    view["scorecard"] = sc
+    return view
+
+
+def dump_compact_json(obj: Any) -> str:
+    """Serialize JSON compactly without indentation whitespace to minimize LLM prompt tokens."""
+    return json.dumps(obj, separators=(",", ":"), default=str)
 
 
 def _repo_root() -> Path:
@@ -117,6 +217,80 @@ class CloudLlmClient:
         self.session = session or requests.Session()
         self._sleep = retry_sleep or time.sleep
         self._discovered_gemini_models: list[str] | None = None
+        self._usage_lock = threading.Lock()
+        self.usage_records: list[dict[str, Any]] = []
+
+    def _record_usage(
+        self,
+        *,
+        model_name: str,
+        role: str | None,
+        ticker: str | None,
+        input_tokens: int,
+        output_tokens: int,
+        cached_tokens: int = 0,
+        thought_tokens: int = 0,
+        cache_creation_tokens: int = 0,
+        total_tokens: int | None = None,
+    ) -> None:
+        in_tok = max(0, int(input_tokens))
+        out_tok = max(0, int(output_tokens))
+        cached_tok = max(0, int(cached_tokens))
+        thought_tok = max(0, int(thought_tokens))
+        tot_tok = int(total_tokens) if total_tokens is not None else (in_tok + out_tok + thought_tok)
+        cost_usd = estimate_llm_cost_usd(
+            self.provider,
+            model_name,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cached_tokens=cached_tok,
+            thought_tokens=thought_tok,
+            cache_creation_tokens=cache_creation_tokens,
+        )
+        rec: dict[str, Any] = {
+            "timestamp": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "provider": self.provider,
+            "model": model_name,
+            "role": role or "llm",
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "cached_tokens": cached_tok,
+            "thought_tokens": thought_tok,
+            "total_tokens": tot_tok,
+            "total_cost_usd": cost_usd,
+        }
+        if ticker:
+            rec["ticker"] = ticker
+        with self._usage_lock:
+            self.usage_records.append(rec)
+
+    def usage_summary(self) -> dict[str, Any]:
+        """Aggregate token counts and estimated USD spend across all completed calls."""
+        with self._usage_lock:
+            recs = list(self.usage_records)
+        by_role: dict[str, dict[str, Any]] = {}
+        for r in recs:
+            role = str(r.get("role") or "llm")
+            bucket = by_role.setdefault(
+                role,
+                {"calls": 0, "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "thought_tokens": 0, "cost_usd": 0.0},
+            )
+            bucket["calls"] += 1
+            bucket["input_tokens"] += int(r.get("input_tokens") or 0)
+            bucket["output_tokens"] += int(r.get("output_tokens") or 0)
+            bucket["cached_tokens"] += int(r.get("cached_tokens") or 0)
+            bucket["thought_tokens"] += int(r.get("thought_tokens") or 0)
+            bucket["cost_usd"] = round(bucket["cost_usd"] + float(r.get("total_cost_usd") or 0.0), 6)
+        return {
+            "calls": len(recs),
+            "input_tokens": sum(int(r.get("input_tokens") or 0) for r in recs),
+            "output_tokens": sum(int(r.get("output_tokens") or 0) for r in recs),
+            "cached_tokens": sum(int(r.get("cached_tokens") or 0) for r in recs),
+            "thought_tokens": sum(int(r.get("thought_tokens") or 0) for r in recs),
+            "total_tokens": sum(int(r.get("total_tokens") or 0) for r in recs),
+            "cost_usd": round(sum(float(r.get("total_cost_usd") or 0.0) for r in recs), 6),
+            "by_role": by_role,
+        }
 
     def _discover_gemini_models(self) -> list[str]:
         """Query Google's live `/v1beta/models` catalog once if configured models return 404."""
@@ -169,6 +343,9 @@ class CloudLlmClient:
         max_tokens: int,
         *,
         use_thinking_budget: bool = True,
+        enable_search: bool = False,
+        role: str | None = None,
+        ticker: str | None = None,
     ) -> str:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
         # Modern Gemini thinking models count reasoning tokens inside maxOutputTokens; cap thinkingBudget
@@ -182,6 +359,8 @@ class CloudLlmClient:
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
             "generationConfig": gen_cfg,
         }
+        if enable_search:
+            body["tools"] = [{"google_search": {}}]
         resp = self.session.post(
             url,
             headers={"Content-Type": "application/json", "x-goog-api-key": self.api_key},
@@ -189,10 +368,17 @@ class CloudLlmClient:
             timeout=self.timeout,
         )
         status = getattr(resp, "status_code", 200)
+        if status == 400 and enable_search:
+            # Some Gemini tiers or older models reject google_search grounding; retry cleanly without tools.
+            return self._gemini_once(
+                model_name, system_prompt, user_prompt, max_tokens,
+                use_thinking_budget=use_thinking_budget, enable_search=False, role=role, ticker=ticker,
+            )
         if status == 400 and use_thinking_budget:
             # Some older/non-thinking Gemini models reject thinkingConfig; retry cleanly without it.
             return self._gemini_once(
-                model_name, system_prompt, user_prompt, max_tokens, use_thinking_budget=False
+                model_name, system_prompt, user_prompt, max_tokens,
+                use_thinking_budget=False, enable_search=enable_search, role=role, ticker=ticker,
             )
         if status >= 400:
             api_msg = ""
@@ -215,10 +401,31 @@ class CloudLlmClient:
             text = "".join(str(p.get("text") or "") for p in parts).strip()
         if not text:
             raise RuntimeError(f"Gemini ({model_name}) returned empty text")
+        meta = data.get("usageMetadata") or {}
+        if isinstance(meta, dict):
+            self._record_usage(
+                model_name=model_name,
+                role=role,
+                ticker=ticker,
+                input_tokens=int(meta.get("promptTokenCount") or 0),
+                output_tokens=int(meta.get("candidatesTokenCount") or 0),
+                cached_tokens=int(meta.get("cachedContentTokenCount") or 0),
+                thought_tokens=int(meta.get("thoughtsTokenCount") or 0),
+                total_tokens=int(meta["totalTokenCount"]) if meta.get("totalTokenCount") is not None else None,
+            )
         self.active_model = model_name
         return text
 
-    def generate(self, system_prompt: str, user_prompt: str, *, max_tokens: int = 4096) -> str:
+    def generate(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        max_tokens: int = 4096,
+        role: str | None = None,
+        ticker: str | None = None,
+        enable_search: bool = False,
+    ) -> str:
         if self.provider == "gemini":
             static_fallbacks = ("gemini-3.5-flash", "gemini-3.8-flash", "gemini-2.5-flash")
             candidates: list[str] = []
@@ -237,7 +444,10 @@ class CloudLlmClient:
                 tried.add(model_name)
                 for attempt, wait_sec in enumerate((15.0, 35.0, 0.0)):
                     try:
-                        return self._gemini_once(model_name, system_prompt, user_prompt, max_tokens)
+                        return self._gemini_once(
+                            model_name, system_prompt, user_prompt, max_tokens,
+                            enable_search=enable_search, role=role, ticker=ticker,
+                        )
                     except requests.HTTPError as exc:
                         last_err = exc
                         status = getattr(getattr(exc, "response", None), "status_code", 0)
@@ -269,7 +479,13 @@ class CloudLlmClient:
                 "model": self.model,
                 "max_tokens": int(max_tokens),
                 "temperature": 0.2,
-                "system": system_prompt,
+                "system": [
+                    {
+                        "type": "text",
+                        "text": system_prompt,
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
                 "messages": [{"role": "user", "content": user_prompt}],
             }
             try:
@@ -291,6 +507,22 @@ class CloudLlmClient:
             text = "".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text").strip()
             if not text:
                 raise RuntimeError("Anthropic returned empty text")
+            usage = data.get("usage") or {}
+            if isinstance(usage, dict):
+                uncached_in = int(usage.get("input_tokens") or 0)
+                cache_write = int(usage.get("cache_creation_input_tokens") or 0)
+                cache_read = int(usage.get("cache_read_input_tokens") or 0)
+                out_tok = int(usage.get("output_tokens") or 0)
+                self._record_usage(
+                    model_name=self.model,
+                    role=role,
+                    ticker=ticker,
+                    input_tokens=uncached_in + cache_write + cache_read,
+                    output_tokens=out_tok,
+                    cached_tokens=cache_read,
+                    cache_creation_tokens=cache_write,
+                    total_tokens=uncached_in + cache_write + cache_read + out_tok,
+                )
             return text
 
         raise ValueError(f"Unsupported LLM provider: {self.provider}")
@@ -330,6 +562,7 @@ def _plain_page(
     portfolio_md: str | None = None,
     assessment_md: str | None = None,
     reminders_md: str | None = None,
+    open_check_md: str | None = None,
 ) -> str:
     acc = (payload or {}).get("previous_day_accuracy") or {}
     prior = acc.get("plain_english_summary") or "No prior-day recommendations were recorded."
@@ -338,6 +571,8 @@ def _plain_page(
         "## Plain-English Summary\n" + summary + "\n",
         "## Prior-Day Recommendation Accuracy Review\n" + prior + "\n",
     ]
+    if open_check_md:
+        parts.append("## Open Picks Check\n" + open_check_md.strip() + "\n")
     if portfolio_md:
         parts.append("## Portfolio Action Plan\n" + portfolio_md.strip() + "\n")
     if assessment_md:
@@ -497,6 +732,10 @@ def run_cloud_daily(
     ordered = sorted(cands, key=lambda c: -float(c.get("score") or 0.0))
     written, over = ordered[:max_writeups], ordered[max_writeups:]
     port_args = ["--portfolio", portfolio_json] if has_portfolio else []
+    search_grounding = os.environ.get("EP_CLOUD_ENABLE_SEARCH", "1").strip().lower() not in ("0", "false", "no", "off")
+
+    _, op_out, _ = runner(["open-picks", "--date", date_str, "--limit", 30], check=False)
+    open_picks = (_json_tail(op_out) or {}).get("open_picks") or []
 
     specs_dir = repo / ".agents" / "agents"
     rules_text = (repo / ".agents" / "AGENTS.md").read_text(encoding="utf-8")
@@ -509,12 +748,51 @@ def run_cloud_daily(
     def _spec(name: str) -> str:
         return (specs_dir / name).read_text(encoding="utf-8")
 
+    def _call_llm(
+        sys_p: str,
+        usr_p: str,
+        *,
+        max_tokens: int,
+        role: str,
+        ticker: str | None = None,
+        enable_search: bool = False,
+    ) -> str:
+        assert llm is not None
+        if isinstance(llm, CloudLlmClient):
+            return llm.generate(
+                sys_p, usr_p, max_tokens=max_tokens, role=role, ticker=ticker, enable_search=enable_search
+            )
+        return llm.generate(sys_p, usr_p, max_tokens=max_tokens)
+
+    # Open Picks News Check pass (matches workflows/daily_scan.py)
+    open_check_text: str | None = None
+    open_file = work_dir / "open_picks_check.md"
+    if open_picks and llm is not None:
+        try:
+            op_txt = _call_llm(
+                _spec("open-picks-checker.md") + "\n\n" + rules_text,
+                "Check these open picks for material breaking news and return only the Markdown bullets.\n\n"
+                "# open picks JSON\n```json\n" + dump_compact_json({"run_date": date_str, "open_picks": open_picks}) + "\n```",
+                max_tokens=1500,
+                role="open_picks",
+                enable_search=search_grounding,
+            )
+            llm_calls += 1
+            if op_txt and op_txt.strip():
+                open_check_text = _strip_code_fence(op_txt)
+                open_file.write_text(open_check_text + "\n", encoding="utf-8")
+                ids = ",".join(str(p["id"]) for p in open_picks if p.get("id") is not None)
+                if ids:
+                    runner(["mark-picks-checked", "--ids", ids, "--date", date_str], check=False)
+        except Exception as exc:
+            llm_errors.append(f"open_picks: {exc}")
+
     # Portfolio Analyst pass (AI if key configured, else deterministic fallback)
     port_text = portfolio_fallback_md.read_text(encoding="utf-8").strip() if portfolio_fallback_md.exists() else None
     if has_portfolio and llm is not None:
         try:
             port_data = json.loads(portfolio_json.read_text(encoding="utf-8"))
-            brief_in = {
+            brief_in = compact_portfolio_for_llm({
                 "run_date": date_str,
                 "macro": payload.get("macro"),
                 "portfolio": {
@@ -523,12 +801,13 @@ def run_cloud_daily(
                               "risk_diagnostics", "core_positions", "small_cleanup_groups")
                     if k in port_data
                 },
-            }
-            ai_port = llm.generate(
+            })
+            ai_port = _call_llm(
                 _spec("portfolio-analyst.md") + "\n\n" + rules_text,
                 "Return the Markdown body for `## Portfolio Action Plan` (no `#`, `##`, or `###` headings).\n\n```json\n"
-                + json.dumps(brief_in, indent=2, default=str) + "\n```",
+                + dump_compact_json(brief_in) + "\n```",
                 max_tokens=3000,
+                role="portfolio",
             )
             llm_calls += 1
             if ai_port and ai_port.strip():
@@ -539,14 +818,22 @@ def run_cloud_daily(
     if not written:
         report_path.write_text(
             _plain_page(date_str, "No stocks passed today's screen, so there are no new research ideas today.",
-                        payload, port_text, assessment_text, reminders_text),
+                        payload, port_text, assessment_text, reminders_text, open_check_text),
             encoding="utf-8",
         )
         runner(["validate-report", "--report", report_path, "--candidates", candidates_path], check=False)
         runner(["export-tos", "--report", report_path, "--candidates", candidates_path, *port_args, "--output-dir", r_dir], check=False)
         runner(["render-html", "--report", report_path, "--candidates", candidates_path, *port_args], check=False)
         runner(["notify", "--report", report_path, *port_args, *dry_args], check=False)
-        return {"ok": True, "outcome": "screen_empty", "cards": 0, "llm_calls": llm_calls, "materialized": materialized, "report_path": str(report_path)}
+        usage_summary = llm.usage_summary() if isinstance(llm, CloudLlmClient) else {
+            "calls": llm_calls, "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0,
+            "thought_tokens": 0, "total_tokens": 0, "cost_usd": 0.0, "by_role": {},
+        }
+        return {
+            "ok": True, "outcome": "screen_empty", "cards": 0, "llm_calls": llm_calls,
+            "cost_usd": usage_summary["cost_usd"], "token_usage": usage_summary,
+            "materialized": materialized, "report_path": str(report_path),
+        }
 
     if llm is None:
         # Deterministic fallback when no LLM API key is provided in GitHub Secrets
@@ -558,6 +845,8 @@ def run_cloud_daily(
         if port_text:
             portfolio_file.write_text(port_text, encoding="utf-8")
         rep_args: list[Any] = ["repair-report", "--report", report_path, "--candidates", candidates_path]
+        if open_check_text:
+            rep_args += ["--open-picks-file", open_file]
         if port_text:
             rep_args += ["--portfolio-file", portfolio_file]
         if assessment_text:
@@ -574,22 +863,39 @@ def run_cloud_daily(
             b = int(c["bucket"])
             spec_name = "etf-macro-analyst.md" if b == 4 else ("forensic-fundamental-analyst.md" if b == 3 else "catalyst-swing-analyst.md")
             hz = c.get("horizon") or HORIZON[b]
-            one = {"run_date": payload.get("run_date"), "macro": payload.get("macro"), "buckets": {f"bucket_{b}": [c]}}
+            one = {
+                "run_date": payload.get("run_date"),
+                "macro": payload.get("macro"),
+                "buckets": {f"bucket_{b}": [compact_candidate_for_llm(c)]},
+            }
             user_p = (
                 f"Research ONE candidate: {c['ticker']} ({c['direction']}, Bucket {b}, {hz}).\n"
                 "Return your `#### Evidence — TICKER` section followed by the card (or `DROPPED: TICKER — reason`).\n\n"
-                "# candidates JSON\n```json\n" + json.dumps(one, indent=2, default=str) + "\n```"
+                "# candidates JSON\n```json\n" + dump_compact_json(one) + "\n```"
             )
             try:
-                txt = llm.generate(_spec(spec_name) + "\n\n" + rules_text, user_p, max_tokens=2000)
+                txt = _call_llm(
+                    _spec(spec_name) + "\n\n" + rules_text,
+                    user_p,
+                    max_tokens=2000,
+                    role="analyst",
+                    ticker=str(c["ticker"]),
+                    enable_search=search_grounding,
+                )
                 return c, bool(txt and txt.strip()), _strip_code_fence(txt)
             except Exception as exc:
                 llm_errors.append(f"analyst({c['ticker']}): {exc}")
                 return c, False, ""
 
+        # Group Stage 2 passes by agent spec so consecutive calls reuse the same system prompt prefix for caching.
+        def _spec_group(c: dict[str, Any]) -> int:
+            b = int(c["bucket"])
+            return 2 if b == 4 else (1 if b == 3 else 0)
+
+        analyst_batch = sorted(written, key=lambda c: (_spec_group(c), -float(c.get("score") or 0.0)))
         effective_workers = min(max(1, int(max_workers)), 2) if provider == "gemini" else max(1, int(max_workers))
         with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as ex:
-            outs = list(ex.map(_run_analyst, written))
+            outs = list(ex.map(_run_analyst, analyst_batch))
         llm_calls += len(written)
         good = [(c, t) for c, ok, t in outs if ok]
         failed = [c for c, ok, _ in outs if not ok]
@@ -602,13 +908,22 @@ def run_cloud_daily(
             c, atext = pair
             side_role = "Bear Prosecutor" if str(c.get("direction", "")).upper() == "LONG" else "Bull Defender"
             b = int(c["bucket"])
-            one = {"run_date": payload.get("run_date"), "macro": payload.get("macro"), "buckets": {f"bucket_{b}": [c]}}
+            one = {
+                "run_date": payload.get("run_date"),
+                "macro": payload.get("macro"),
+                "buckets": {f"bucket_{b}": [compact_candidate_for_llm(c)]},
+            }
             up = (
                 f"Act as the {side_role} against the analyst draft for {c['ticker']} ({c['direction']}, Bucket {b}).\n\n"
-                "# Analyst Draft\n" + atext + "\n\n# Candidate JSON\n```json\n" + json.dumps(one, indent=2, default=str) + "\n```"
+                "# Analyst Draft\n" + atext + "\n\n# Candidate JSON\n```json\n" + dump_compact_json(one) + "\n```"
             )
             try:
-                return id(c), _strip_code_fence(llm.generate(debate_spec, up, max_tokens=900))
+                return id(c), _strip_code_fence(
+                    _call_llm(
+                        debate_spec, up, max_tokens=900, role="debater", ticker=str(c["ticker"]),
+                        enable_search=search_grounding,
+                    )
+                )
             except Exception as exc:
                 llm_errors.append(f"debater({c['ticker']}): {exc}")
                 return id(c), ""
@@ -630,12 +945,13 @@ def run_cloud_daily(
             parts.append(f"\n## {c['ticker']} ({c['direction']}, Bucket {c['bucket']}) — {who}\n{t}\n" + (f"\n{dtxt}\n" if dtxt else ""))
         writeups = "".join(parts)
 
+        critic_view = compact_critic_payload(payload, {id(c) for c, _ in good})
         critic_sys = _spec("risk-critic.md") + "\n\n" + rules_text
         critic_user = (
             f"Write the complete daily research brief for {date_str} in the exact Markdown format required. "
             "Output ONLY the Markdown brief (no preamble or code fences). Do not write Ref Price or Entry Zone lines; "
             "the program inserts them.\n\n# Candidates JSON\n```json\n"
-            + json.dumps(payload, indent=2, default=str) + "\n```\n\n" + writeups
+            + dump_compact_json(critic_view) + "\n```\n\n" + writeups
         )
         portfolio_file = work_dir / "portfolio_action_plan.md"
         if port_text:
@@ -648,6 +964,8 @@ def run_cloud_daily(
             rep_args: list[Any] = ["repair-report", "--report", report_path, "--candidates", candidates_path]
             for ln in rejected_lines:
                 rep_args += ["--rejected", ln]
+            if open_check_text:
+                rep_args += ["--open-picks-file", open_file]
             if port_text:
                 rep_args += ["--portfolio-file", portfolio_file]
             if assessment_text:
@@ -660,17 +978,18 @@ def run_cloud_daily(
 
         ok_val, v_res = False, {}
         try:
-            draft = _strip_code_fence(llm.generate(critic_sys, critic_user, max_tokens=6000))
+            draft = _strip_code_fence(_call_llm(critic_sys, critic_user, max_tokens=6000, role="critic"))
             llm_calls += 1
             report_path.write_text(draft + "\n", encoding="utf-8")
             ok_val, v_res = _repair_val()
             if not ok_val:
                 errs = "\n".join(f"- {e}" for e in v_res.get("errors", []))
                 fixed = _strip_code_fence(
-                    llm.generate(
+                    _call_llm(
                         critic_sys,
                         f"Fix these validator errors and return ONLY the corrected full Markdown brief:\n{errs}\n\n{draft}",
                         max_tokens=6000,
+                        role="critic_fix",
                     )
                 )
                 llm_calls += 1
@@ -686,7 +1005,7 @@ def run_cloud_daily(
             critic_skipped = True
             report_path.write_text(
                 _plain_page(date_str, "Cloud critic step did not validate cleanly; showing portfolio and regime summary.",
-                            payload, port_text, assessment_text, reminders_text),
+                            payload, port_text, assessment_text, reminders_text, open_check_text),
                 encoding="utf-8",
             )
             ok_val, v_res = _repair_val()
@@ -696,18 +1015,35 @@ def run_cloud_daily(
     if cards:
         runner(["record-ledger", "--report", report_path, "--candidates", candidates_path, "--date", date_str, "--model-id", model_label], check=False)
 
+    usage_summary = llm.usage_summary() if isinstance(llm, CloudLlmClient) else {
+        "calls": llm_calls, "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0,
+        "thought_tokens": 0, "total_tokens": 0, "cost_usd": 0.0, "by_role": {},
+    }
+    if isinstance(llm, CloudLlmClient) and llm.usage_records:
+        calls_path = d_dir / "llm_calls.jsonl"
+        with calls_path.open("a", encoding="utf-8") as fh:
+            for rec in llm.usage_records:
+                fh.write(json.dumps({"run_date": date_str, "kind": "scheduled", **rec}) + "\n")
+
     runner(["export-tos", "--report", report_path, "--candidates", candidates_path, *port_args, "--output-dir", r_dir], check=False)
     banner_args = ["--banner", "Cloud runner used fallback mode today (no AI critic review)."] if critic_skipped else []
     runner(["render-html", "--report", report_path, "--candidates", candidates_path, *port_args, *banner_args], check=False)
     runner(["mark-closes-reported", "--candidates", candidates_path, "--date", date_str], check=False)
-    runner([
+    log_args: list[Any] = [
         "log-run", "--date", date_str, "--outcome", "brief" if cards else "all_rejected",
-        "--model-id", model_label, "--universe", stats.get("universe_scanned") or 0,
+        "--runner", "cloud-runner",
+        "--model-id", getattr(llm, "active_model", None) or model_label,
+        "--universe", stats.get("universe_scanned") or 0,
         "--with-bars", stats.get("pass1_ohlcv_loaded") or 0, "--candidates-count", len(cands),
         "--cards", cards, "--calls", llm_calls,
+        "--cost-usd", usage_summary["cost_usd"],
+        "--input-tokens", usage_summary["input_tokens"],
+        "--output-tokens", usage_summary["output_tokens"],
+        "--cached-tokens", usage_summary["cached_tokens"],
         *(["--critic-skipped"] if critic_skipped else []),
         *(["--grade-failed"] if grade_failed else []),
-    ], check=False)
+    ]
+    runner(log_args, check=False)
     _, n_out, _ = runner(["notify", "--report", report_path, *port_args, *dry_args], check=False)
 
     return {
@@ -718,6 +1054,8 @@ def run_cloud_daily(
         "llm_provider": provider,
         "llm_model": getattr(llm, "active_model", None) or model_id,
         "llm_calls": llm_calls,
+        "cost_usd": usage_summary["cost_usd"],
+        "token_usage": usage_summary,
         "critic_skipped": critic_skipped,
         "llm_errors": llm_errors[:8],
         "validator_errors": validator_errors[:8],

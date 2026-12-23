@@ -13,6 +13,7 @@ Strictly research-only: nothing here places or routes an order.
 """
 
 import asyncio
+import copy
 import datetime as dt
 import json
 import os
@@ -251,6 +252,18 @@ phase("Stage 2: Per-Candidate Analyst Passes & Open-Picks Check")
 sem = asyncio.Semaphore(analyst_concurrency)
 
 
+def _compact_cand(c: dict) -> dict:
+    trimmed = copy.deepcopy(c)
+    opt = trimmed.get("options_flow")
+    if isinstance(opt, dict):
+        opt.pop("chain_quotes", None)
+    return trimmed
+
+
+def _compact_json(obj) -> str:
+    return json.dumps(obj, separators=(",", ":"), default=str)
+
+
 def analyst_prompt(c: dict) -> str:
     b = int(c["bucket"])
     if b == 4:
@@ -260,14 +273,14 @@ def analyst_prompt(c: dict) -> str:
     else:
         spec = specs / "catalyst-swing-analyst.md"
     hz = c.get("horizon") or HORIZON[b]
-    one = {"run_date": payload.get("run_date"), "macro": payload.get("macro"), "buckets": {f"bucket_{b}": [c]}}
+    one = {"run_date": payload.get("run_date"), "macro": payload.get("macro"), "buckets": {f"bucket_{b}": [_compact_cand(c)]}}
     extra_skill = f", plus `{forensics_skill}`" if b != 4 else ""
     return (
         f"Follow the role spec in `{spec}` exactly (read it first){extra_skill} and the standing rules in "
         f"`{rules}`. Research ONE candidate: {c['ticker']} ({c['direction']}, Bucket {b}, {hz}).\n"
         "Do not edit any file. Return, via finish, your `#### Evidence — TICKER` section followed by the card "
         "(or the `DROPPED: TICKER — reason` line), in the exact output format of the spec.\n\n"
-        "# candidates JSON\n```json\n" + json.dumps(one, indent=2, default=str) + "\n```\n"
+        "# candidates JSON\n```json\n" + _compact_json(one) + "\n```\n"
     )
 
 
@@ -292,7 +305,7 @@ async def open_picks_check():
         text = await agent(
             f"Follow the role spec in `{spec}` exactly (read it first). Do not edit any file. Return the bullets "
             "via finish.\n\n# open picks JSON\n```json\n"
-            + json.dumps({"run_date": run_date, "open_picks": open_picks}, indent=2, default=str) + "\n```\n",
+            + _compact_json({"run_date": run_date, "open_picks": open_picks}) + "\n```\n",
             schema={"type": "string"}, role="Open Picks News Check", type_name="self")
     except Exception as exc:
         log(f"warning: open-picks check failed: {exc}")
@@ -308,7 +321,7 @@ async def portfolio_review():
         return None
     spec = specs / "portfolio-analyst.md"
     port_data = json.loads(portfolio_json.read_text(encoding="utf-8"))
-    brief_input = {
+    brief_input = copy.deepcopy({
         "run_date": run_date,
         "macro": payload.get("macro"),
         "portfolio": {
@@ -317,12 +330,15 @@ async def portfolio_review():
                       "risk_diagnostics", "core_positions", "small_cleanup_groups")
             if k in port_data
         },
-    }
+    })
+    for pos in (brief_input.get("portfolio") or {}).get("core_positions") or []:
+        if isinstance(pos, dict) and isinstance(pos.get("options_flow"), dict):
+            pos["options_flow"].pop("chain_quotes", None)
     try:
         text = await agent(
             f"Follow the role spec in `{spec}` exactly (read it first). Do not edit any file. Return the "
             "Markdown body for `## Portfolio Action Plan` via finish (no `#`, `##`, or `###` headings).\n\n"
-            "# portfolio JSON\n```json\n" + json.dumps(brief_input, indent=2, default=str) + "\n```\n",
+            "# portfolio JSON\n```json\n" + _compact_json(brief_input) + "\n```\n",
             schema={"type": "string"}, role="Portfolio Action Plan Analyst", type_name="self")
         if text and text.strip():
             return text.strip()
@@ -376,7 +392,7 @@ else:
         c, analyst_text = pair
         side_role = "Bear Prosecutor" if str(c.get("direction", "")).upper() == "LONG" else "Bull Defender"
         b = int(c["bucket"])
-        one = {"run_date": payload.get("run_date"), "macro": payload.get("macro"), "buckets": {f"bucket_{b}": [c]}}
+        one = {"run_date": payload.get("run_date"), "macro": payload.get("macro"), "buckets": {f"bucket_{b}": [_compact_cand(c)]}}
         prompt = (
             f"Follow the role spec in `{specs / 'devil-advocate-debater.md'}` exactly (read it first) and the standing "
             f"rules in `{rules}`. Act as the {side_role} against the analyst's draft card for {c['ticker']} "
@@ -384,7 +400,7 @@ else:
             "block via finish.\n\n# Analyst Draft & Evidence\n"
             + analyst_text
             + "\n\n# Candidate JSON\n```json\n"
-            + json.dumps(one, indent=2, default=str)
+            + _compact_json(one)
             + "\n```\n"
         )
         async with sem:
@@ -413,7 +429,7 @@ else:
     # The critic's JSON: only the candidates that got a write-up, with the full scorecard (including the
     # current-setup lines) minus the figures that judge shorts against holding IWM (fork review item 6).
     keep = {id(c) for c, _ in good}
-    view = dict(payload, buckets={k: [c for c in (v or []) if id(c) in keep] for k, v in payload["buckets"].items()})
+    view = dict(payload, buckets={k: [_compact_cand(c) for c in (v or []) if id(c) in keep] for k, v in payload["buckets"].items()})
     sc = json.loads(json.dumps(view.get("scorecard") or {}))
     for entry in (sc.get("buckets") or {}).values():
         if isinstance(entry, dict):
@@ -426,7 +442,7 @@ else:
                 entry["current_setup"] = {k: cur.get(k) for k in ("since", "since_text") if k in cur}
     view["scorecard"] = sc
     critic_json = work_dir / "critic_view.json"
-    critic_json.write_text(json.dumps(view, indent=2, default=str), encoding="utf-8")
+    critic_json.write_text(_compact_json(view), encoding="utf-8")
 
     parts = ["# Analyst write-ups\n\nOne per candidate: the analyst's evidence notes, then its draft card "
              "(or its reason for dropping the candidate).\n"]

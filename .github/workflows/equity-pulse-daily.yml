@@ -2,7 +2,8 @@ name: Equity Pulse Daily Cloud Brief
 
 on:
   schedule:
-    # 8:00 AM EST (13:00 UTC) Monday-Friday; adjust to 0 12 * * 1-5 during EDT if desired
+    # Dual EDT (12:00 UTC) and EST (13:00 UTC) crons for 8:00 AM America/New_York; DST guard skips the non-matching hour.
+    - cron: '0 12 * * 1-5'
     - cron: '0 13 * * 1-5'
   workflow_dispatch:
     inputs:
@@ -29,13 +30,40 @@ jobs:
   daily-brief:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    outputs:
+      should_run: ${{ steps.gate.outputs.should_run }}
     steps:
+      - name: Check schedule DST guard and repo secrets
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HAS_SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT != '' }}
+        run: |
+          if [ "$EVENT_NAME" != "schedule" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$HAS_SEC_USER_AGENT" != "true" ]; then
+            echo "Scheduled run skipped: SEC_USER_AGENT secret is not configured on this repository."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          NY_HOUR="$(TZ=America/New_York date +%H)"
+          if [ "$NY_HOUR" != "08" ]; then
+            echo "Scheduled run skipped by DST guard (America/New_York hour is $NY_HOUR, target is 08)."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "should_run=true" >> "$GITHUB_OUTPUT"
+
       - name: Checkout repository
+        if: steps.gate.outputs.should_run == 'true'
         uses: actions/checkout@v4
         with:
           persist-credentials: false
 
       - name: Set up Python 3.12
+        if: steps.gate.outputs.should_run == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -43,10 +71,12 @@ jobs:
           cache-dependency-path: equity-pulse/requirements.txt
 
       - name: Install dependencies
+        if: steps.gate.outputs.should_run == 'true'
         working-directory: equity-pulse
         run: python -m pip install -r requirements.txt
 
       - name: Restore fast L1 workflow caches and private alert state
+        if: steps.gate.outputs.should_run == 'true'
         uses: actions/cache@v4
         with:
           path: |
@@ -55,6 +85,7 @@ jobs:
             equity-pulse/data/ohlcv_bars.db
             equity-pulse/data/catalyst_intel.db
             equity-pulse/data/runs.jsonl
+            equity-pulse/data/llm_calls.jsonl
             equity-pulse/data/setups.jsonl
             equity-pulse/data/assessment_checkpoints.json
             equity-pulse/data/covered_call_alerts_state.json
@@ -70,6 +101,7 @@ jobs:
             ep-state-v1-${{ github.ref_name }}-
 
       - name: Pull authoritative Equity Pulse research databases from GitHub Releases
+        if: steps.gate.outputs.should_run == 'true'
         working-directory: equity-pulse
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -77,6 +109,7 @@ jobs:
         run: python -m src.cli state-sync pull || true
 
       - name: Run full Equity Pulse cloud daily scan and send Discord brief
+        if: steps.gate.outputs.should_run == 'true'
         working-directory: equity-pulse
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -87,6 +120,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           EP_CLOUD_LLM_MODEL: ${{ secrets.EP_CLOUD_LLM_MODEL }}
+          EP_CLOUD_ENABLE_SEARCH: ${{ vars.EP_CLOUD_ENABLE_SEARCH || '1' }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           SCHWAB_APP_KEY: ${{ secrets.SCHWAB_APP_KEY }}
           SCHWAB_APP_SECRET: ${{ secrets.SCHWAB_APP_SECRET }}
@@ -108,12 +142,12 @@ jobs:
           python -m src.cli cloud-daily $ARGS
 
       - name: Pack allowlisted public research databases for release upload
-        if: success() && inputs.smoke != true
+        if: success() && steps.gate.outputs.should_run == 'true' && inputs.smoke != true
         working-directory: equity-pulse
         run: python -m src.cli state-sync pack --bundle-dir /tmp/ep-state-bundle
 
       - name: Stage public research state bundle between jobs
-        if: success() && inputs.smoke != true
+        if: success() && steps.gate.outputs.should_run == 'true' && inputs.smoke != true
         uses: actions/upload-artifact@v4
         with:
           name: ep-state-bundle
@@ -121,9 +155,24 @@ jobs:
           retention-days: 1
           if-no-files-found: ignore
 
+      - name: Notify Discord on workflow failure
+        if: failure() && steps.gate.outputs.should_run == 'true'
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 -c "import json, os, urllib.request
+          url = os.environ.get('DISCORD_WEBHOOK_URL', '').strip()
+          if not url:
+              raise SystemExit(0)
+          msg = f\"Equity Pulse workflow FAILED: {os.environ.get('WORKFLOW_NAME')} — inspect logs: {os.environ.get('RUN_URL')}\"
+          req = urllib.request.Request(url, data=json.dumps({'content': msg}).encode('utf-8'), headers={'Content-Type': 'application/json', 'User-Agent': 'EquityPulseActions/1.0'})
+          urllib.request.urlopen(req, timeout=15).read()"
+
   publish-state:
     needs: daily-brief
-    if: success() && inputs.smoke != true
+    if: success() && needs.daily-brief.outputs.should_run == 'true' && inputs.smoke != true
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

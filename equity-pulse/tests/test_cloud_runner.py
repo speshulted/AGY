@@ -11,7 +11,12 @@ import yaml
 
 from src.cloud_runner import (
     CloudLlmClient,
+    compact_candidate_for_llm,
+    compact_critic_payload,
+    compact_portfolio_for_llm,
     detect_llm_provider,
+    dump_compact_json,
+    estimate_llm_cost_usd,
     materialize_cloud_data_files,
     run_cloud_daily,
 )
@@ -267,6 +272,19 @@ def test_github_actions_workflows_valid_and_least_privilege() -> None:
     assert "github.repository_owner" in job_if
     assert "[schwab-reauth]" in job_if
 
+    ci_wf = root / ".github" / "workflows" / "ci-tests.yml"
+    assert ci_wf.exists()
+    cidoc = yaml.safe_load(ci_wf.read_text(encoding="utf-8"))
+    assert cidoc["permissions"] == {"contents": "read"}
+    ci_steps = (cidoc.get("jobs") or {}).get("pytest", {}).get("steps") or []
+    assert any("pytest" in str(s.get("run") or "") for s in ci_steps)
+
+    # Verify DST guard, llm_calls.jsonl cache, and failure Discord alert exist on daily/intraday workflows
+    daily_txt = (root / ".github" / "workflows" / "equity-pulse-daily.yml").read_text(encoding="utf-8")
+    assert "America/New_York" in daily_txt and "llm_calls.jsonl" in daily_txt and "if: failure()" in daily_txt
+    intraday_txt = (root / ".github" / "workflows" / "equity-pulse-intraday.yml").read_text(encoding="utf-8")
+    assert "America/New_York" in intraday_txt and "if: failure()" in intraday_txt
+
 
 def test_fred_error_notes_redact_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
     """FRED network exceptions often embed api_key=... in str(exc); notes must log only type(exc).__name__."""
@@ -287,4 +305,356 @@ def test_fred_error_notes_redact_api_key(monkeypatch: pytest.MonkeyPatch) -> Non
     assert "api_key=" not in joined
     assert "FRED VIXCLS unavailable: ConnectionError" in joined
     assert "FRED DGS10 unavailable: ConnectionError" in joined
+
+
+def test_estimate_llm_cost_and_client_usage_tracking() -> None:
+    # Gemini Flash: 100k input (20k cached -> 80k uncached), 10k output + 5k thoughts
+    g_cost = estimate_llm_cost_usd(
+        "gemini", "gemini-3.5-flash",
+        input_tokens=100_000, output_tokens=10_000, cached_tokens=20_000, thought_tokens=5_000,
+    )
+    expected_g = round((80_000 * 0.30 + 20_000 * 0.30 * 0.25 + 15_000 * 2.50) / 1_000_000.0, 6)
+    assert g_cost == expected_g
+
+    # Anthropic Sonnet: 50k total input (10k uncached + 10k cache write + 30k cache read), 5k output
+    a_cost = estimate_llm_cost_usd(
+        "anthropic", "claude-sonnet-4-20250514",
+        input_tokens=50_000, output_tokens=5_000, cached_tokens=30_000, cache_creation_tokens=10_000,
+    )
+    expected_a = round((10_000 * 3.0 + 10_000 * 3.75 + 30_000 * 0.30 + 5_000 * 15.0) / 1_000_000.0, 6)
+    assert a_cost == expected_a
+
+    class _Resp:
+        def __init__(self, body: dict[str, Any]) -> None:
+            self.status_code = 200
+            self._body = body
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._body
+
+    class _UsageSess:
+        def post(self, url: str, **kw: Any) -> _Resp:
+            if "generativelanguage" in url:
+                return _Resp({
+                    "candidates": [{"content": {"parts": [{"text": "ok"}]}}],
+                    "usageMetadata": {
+                        "promptTokenCount": 12_000,
+                        "candidatesTokenCount": 1_500,
+                        "cachedContentTokenCount": 4_000,
+                        "thoughtsTokenCount": 500,
+                        "totalTokenCount": 14_000,
+                    },
+                })
+            return _Resp({
+                "content": [{"type": "text", "text": "ok"}],
+                "usage": {
+                    "input_tokens": 2_000,
+                    "cache_creation_input_tokens": 1_000,
+                    "cache_read_input_tokens": 5_000,
+                    "output_tokens": 800,
+                },
+            })
+
+    g_cli = CloudLlmClient("gemini", "K", "gemini-3.5-flash", session=_UsageSess())
+    g_cli.generate("sys", "usr", role="analyst", ticker="ACME")
+    g_cli.generate("sys", "usr", role="critic")
+    gs = g_cli.usage_summary()
+    assert gs["calls"] == 2
+    assert gs["input_tokens"] == 24_000
+    assert gs["output_tokens"] == 3_000
+    assert gs["cached_tokens"] == 8_000
+    assert gs["thought_tokens"] == 1_000
+    assert gs["cost_usd"] > 0.0
+    assert set(gs["by_role"].keys()) == {"analyst", "critic"}
+
+    a_cli = CloudLlmClient("anthropic", "K", "claude-sonnet-4-20250514", session=_UsageSess())
+    a_cli.generate("sys", "usr", role="critic")
+    asum = a_cli.usage_summary()
+    assert asum["input_tokens"] == 8_000
+    assert asum["cached_tokens"] == 5_000
+    assert asum["output_tokens"] == 800
+    assert asum["cost_usd"] > 0.0
+
+
+def test_compact_llm_payload_strips_chain_quotes_and_minifies() -> None:
+    cand_a = {
+        "ticker": "ACME", "direction": "LONG", "bucket": 1, "score": 90.0,
+        "options_flow": {
+            "flow_bias": "bullish", "iv_skew": 0.04, "gex": {"call_wall": 55.0},
+            "top_unusual_contracts": [{"strike": 55.0}],
+            "chain_quotes": {"2027-01-15": {"CALL": [{"strike": 50.0, "bid": 2.1}]}},
+        },
+        "options_playbook": {"recommended_vehicle": "call_spread", "steps": ["step 1"]},
+    }
+    cand_b = {
+        "ticker": "DROPME", "direction": "SHORT", "bucket": 2, "score": 40.0,
+        "options_flow": {"chain_quotes": {"2027-01-15": {"PUT": [{"strike": 20.0}]}}},
+    }
+    payload = {
+        "run_date": "2026-12-22",
+        "macro": {"choppy_regime": False},
+        "scorecard": {
+            "buckets": {
+                "bucket_1": {
+                    "n_closed": 28, "n_beat": 12, "pct_beat": 42.9, "mean_excess": 0.01,
+                    "short": {"n": 5, "mean": 0.04, "mean_market_rel": 0.05},
+                    "current_setup": {"since": "2026-12-10", "since_text": "ok", "extra": 123},
+                }
+            }
+        },
+        "buckets": {"bucket_1": [cand_a], "bucket_2": [cand_b]},
+    }
+
+    trimmed_a = compact_candidate_for_llm(cand_a)
+    assert "chain_quotes" not in trimmed_a["options_flow"]
+    assert trimmed_a["options_flow"]["gex"] == {"call_wall": 55.0}
+    assert trimmed_a["options_playbook"]["recommended_vehicle"] == "call_spread"
+    # Original dict is never mutated
+    assert "chain_quotes" in cand_a["options_flow"]
+
+    critic_view = compact_critic_payload(payload, {id(cand_a)})
+    assert len(critic_view["buckets"]["bucket_1"]) == 1
+    assert len(critic_view["buckets"]["bucket_2"]) == 0
+    assert "chain_quotes" not in critic_view["buckets"]["bucket_1"][0]["options_flow"]
+    b1_sc = critic_view["scorecard"]["buckets"]["bucket_1"]
+    assert "pct_beat" not in b1_sc and "n_beat" not in b1_sc and "mean_excess" not in b1_sc
+    assert "mean" not in b1_sc["short"] and b1_sc["short"]["mean_market_rel"] == 0.05
+    assert b1_sc["current_setup"] == {"since": "2026-12-10", "since_text": "ok"}
+
+    compact_str = dump_compact_json(critic_view)
+    assert "\n  " not in compact_str
+    assert "chain_quotes" not in compact_str
+
+    port_in = {
+        "run_date": "2026-12-22",
+        "portfolio": {
+            "core_positions": [
+                {"ticker": "NVDA", "options_flow": {"gex": {"call_wall": 150.0}, "chain_quotes": {"2027-01-15": {}}}}
+            ]
+        },
+    }
+    trimmed_port = compact_portfolio_for_llm(port_in)
+    assert "chain_quotes" not in trimmed_port["portfolio"]["core_positions"][0]["options_flow"]
+    assert "chain_quotes" in port_in["portfolio"]["core_positions"][0]["options_flow"]
+
+
+def test_run_cloud_daily_logs_tokens_cost_and_compact_prompts(tmp_path: Path, monkeypatch) -> None:
+    from src import cli
+
+    data_dir = tmp_path / "data"
+    rep_dir = tmp_path / "reports"
+    data_dir.mkdir()
+    rep_dir.mkdir()
+    cand_path = data_dir / "candidates_2026-12-22.json"
+    cand_path.write_text(
+        json.dumps(
+            {
+                "run_date": "2026-12-22",
+                "macro": {"choppy_regime": False},
+                "buckets": {
+                    "bucket_1": [
+                        {
+                            "ticker": "ACME", "direction": "LONG", "bucket": 1, "horizon": "1-5d", "score": 85.0,
+                            "ref_price": 50.0, "entry_low": 49.5, "entry_high": 50.5, "stop_price": 46.0, "target_price": 60.0,
+                            "options_flow": {
+                                "flow_bias": "bullish",
+                                "chain_quotes": {"2027-01-15": {"CALL": [{"strike": 50.0, "bid": 2.5}]}},
+                            },
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    prompts_seen: list[str] = []
+
+    class _Resp:
+        def __init__(self, text: str) -> None:
+            self.status_code = 200
+            self._body = {
+                "candidates": [{"content": {"parts": [{"text": text}]}}],
+                "usageMetadata": {
+                    "promptTokenCount": 5_000,
+                    "candidatesTokenCount": 400,
+                    "cachedContentTokenCount": 1_000,
+                    "thoughtsTokenCount": 200,
+                    "totalTokenCount": 5_600,
+                },
+            }
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._body
+
+    class _Sess:
+        def post(self, url: str, **kw: Any) -> _Resp:
+            sys_txt = kw["json"]["system_instruction"]["parts"][0]["text"]
+            usr_txt = kw["json"]["contents"][0]["parts"][0]["text"]
+            prompts_seen.append(usr_txt)
+            if "Adversarial Bull/Bear Debater" in sys_txt:
+                return _Resp("#### Adversarial Debate — ACME (Bear Prosecutor)\n- **Debate Verdict**: MODERATE_CONCERN\n")
+            if "Risk Critic" in sys_txt:
+                return _Resp("# Equity Pulse Daily Research Brief — 2026-12-22\n\n## Plain-English Summary\nTest.\n\nNo setups passed review today.\n")
+            return _Resp("#### Evidence — ACME\n### [LONG] ACME — Bucket 1 (1-5d)\n- **Plain-English Takeaway**: Test.\n")
+
+    monkeypatch.setattr(cli, "DATA_DIR", data_dir)
+    monkeypatch.setenv("GEMINI_API_KEY", "TEST_KEY")
+
+    def _fake_cli(args: list[Any], check: bool = True) -> tuple[int, str, str]:
+        cmd = str(args[0])
+        if cmd == "ingest":
+            return 0, json.dumps({"universe_scanned": 10, "pass1_ohlcv_loaded": 10}), ""
+        if cmd == "validate-report":
+            return 0, json.dumps({"ok": True, "cards_checked": 0, "errors": []}), ""
+        if cmd == "notify":
+            return 0, json.dumps({"dry_run": True, "sent": []}), ""
+        if cmd == "log-run":
+            parsed = cli.build_parser().parse_args([str(a) for a in args])
+            cli.cmd_log_run(parsed)
+            return 0, "{}", ""
+        return 0, "{}", ""
+
+    llm = CloudLlmClient("gemini", "TEST_KEY", "gemini-3.5-flash", session=_Sess(), retry_sleep=lambda _s: None)
+    res = run_cloud_daily(
+        run_date="2026-12-22",
+        dry_run_notify=True,
+        data_dir=data_dir,
+        reports_dir=rep_dir,
+        llm_client=llm,
+        cli_runner=_fake_cli,
+    )
+
+    assert res["ok"] is True
+    assert res["llm_calls"] == 3
+    assert res["cost_usd"] > 0.0
+    assert res["token_usage"]["input_tokens"] == 15_000
+    assert res["token_usage"]["output_tokens"] == 1_200
+    assert res["token_usage"]["cached_tokens"] == 3_000
+    # Prompts never contain raw chain_quotes or pretty-printed JSON, while on-disk candidates JSON is untouched
+    assert len(prompts_seen) == 3
+    assert all("chain_quotes" not in p for p in prompts_seen)
+    assert all('\n  "run_date"' not in p for p in prompts_seen)
+    on_disk = json.loads(cand_path.read_text(encoding="utf-8"))
+    assert "chain_quotes" in on_disk["buckets"]["bucket_1"][0]["options_flow"]
+
+    # Per-call telemetry written to llm_calls.jsonl and aggregated into runs.jsonl
+    call_rows = [json.loads(l) for l in (data_dir / "llm_calls.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(call_rows) == 3
+    assert {r["role"] for r in call_rows} == {"analyst", "debater", "critic"}
+    assert all(r["total_cost_usd"] > 0 for r in call_rows)
+
+    run_rows = [json.loads(l) for l in (data_dir / "runs.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(run_rows) == 1
+    assert run_rows[0]["runner"] == "cloud-runner"
+    assert run_rows[0]["cost_usd"] == res["cost_usd"]
+    assert run_rows[0]["input_tokens"] == 15_000
+    assert run_rows[0]["output_tokens"] == 1_200
+    assert run_rows[0]["cached_tokens"] == 3_000
+
+
+def test_gemini_search_grounding_fallback_and_anthropic_prompt_cache() -> None:
+    seen_bodies: list[dict[str, Any]] = []
+
+    class _Resp:
+        def __init__(self, status_code: int, body: dict[str, Any]) -> None:
+            self.status_code = status_code
+            self._body = body
+            self.text = json.dumps(body)
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._body
+
+    class _Sess:
+        def post(self, url: str, **kw: Any) -> _Resp:
+            seen_bodies.append(kw["json"])
+            if "generativelanguage" in url:
+                if "tools" in kw["json"]:
+                    return _Resp(400, {"error": {"message": "google_search tool not supported"}})
+                return _Resp(200, {"candidates": [{"content": {"parts": [{"text": "fallback ok"}]}}]})
+            return _Resp(200, {"content": [{"type": "text", "text": "cached claude ok"}], "usage": {"input_tokens": 100, "output_tokens": 20}})
+
+    g = CloudLlmClient("gemini", "K", "gemini-3.5-flash", session=_Sess(), retry_sleep=lambda _s: None)
+    assert g.generate("sys", "usr", enable_search=True, role="analyst") == "fallback ok"
+    assert seen_bodies[0].get("tools") == [{"google_search": {}}]
+    assert "tools" not in seen_bodies[1]
+
+    a = CloudLlmClient("anthropic", "K", "claude-sonnet-4-20250514", session=_Sess())
+    assert a.generate("static spec", "usr", role="analyst") == "cached claude ok"
+    assert seen_bodies[2]["system"] == [{"type": "text", "text": "static spec", "cache_control": {"type": "ephemeral"}}]
+
+
+def test_run_cloud_daily_executes_open_picks_checker(tmp_path: Path, monkeypatch) -> None:
+    data_dir = tmp_path / "data"
+    rep_dir = tmp_path / "reports"
+    data_dir.mkdir()
+    rep_dir.mkdir()
+    (data_dir / "candidates_2026-12-22.json").write_text(
+        json.dumps({"run_date": "2026-12-22", "macro": {"choppy_regime": False}, "buckets": {"bucket_1": []}}),
+        encoding="utf-8",
+    )
+    cli_calls: list[list[str]] = []
+
+    def _fake_cli(args: list[Any], check: bool = True) -> tuple[int, str, str]:
+        str_args = [str(a) for a in args]
+        cli_calls.append(str_args)
+        cmd = str_args[0]
+        if cmd == "ingest":
+            return 0, json.dumps({"universe_scanned": 10, "pass1_ohlcv_loaded": 10}), ""
+        if cmd == "open-picks":
+            return 0, json.dumps({"open_picks": [{"id": 42, "ticker": "NVDA", "direction": "LONG", "run_date": "2026-12-18"}]}), ""
+        if cmd == "notify":
+            return 0, json.dumps({"dry_run": True, "sent": []}), ""
+        return 0, "{}", ""
+
+    class _Resp:
+        def __init__(self, text: str) -> None:
+            self.status_code = 200
+            self._body = {
+                "candidates": [{"content": {"parts": [{"text": text}]}}],
+                "usageMetadata": {"promptTokenCount": 1_000, "candidatesTokenCount": 100},
+            }
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._body
+
+    class _Sess:
+        def __init__(self) -> None:
+            self.tools_used: list[Any] = []
+
+        def post(self, url: str, **kw: Any) -> _Resp:
+            self.tools_used.append(kw["json"].get("tools"))
+            return _Resp("- **NVDA (LONG, picked 2026-12-18)**: No thesis-breaking news today.")
+
+    sess = _Sess()
+    monkeypatch.setenv("GEMINI_API_KEY", "TEST_KEY")
+    llm = CloudLlmClient("gemini", "TEST_KEY", "gemini-3.5-flash", session=sess, retry_sleep=lambda _s: None)
+    res = run_cloud_daily(
+        run_date="2026-12-22",
+        dry_run_notify=True,
+        data_dir=data_dir,
+        reports_dir=rep_dir,
+        llm_client=llm,
+        cli_runner=_fake_cli,
+    )
+    assert res["ok"] is True and res["outcome"] == "screen_empty" and res["llm_calls"] == 1
+    assert sess.tools_used == [[{"google_search": {}}]]
+    assert any(c[0] == "mark-picks-checked" and "--ids" in c and "42" in c for c in cli_calls)
+    report_txt = (rep_dir / "2026-12-22.md").read_text(encoding="utf-8")
+    assert "## Open Picks Check" in report_txt
+    assert "No thesis-breaking news today." in report_txt
+
+
 

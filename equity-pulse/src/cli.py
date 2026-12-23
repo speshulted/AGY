@@ -1616,13 +1616,19 @@ def cmd_log_run(args: argparse.Namespace) -> int:
 
     cfg = load_universe_config()
     run_date = _parse_date(args.date).isoformat()
+    runner = getattr(args, "runner", None) or "antigravity-workflow"
+    cost_usd = round(float(getattr(args, "cost_usd", 0.0) or 0.0), 6)
     line: dict[str, Any] = {
-        "run_date": run_date, "outcome": args.outcome, "kind": "scheduled", "runner": "antigravity-workflow",
+        "run_date": run_date, "outcome": args.outcome, "kind": "scheduled", "runner": runner,
         "finished": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "universe": args.universe, "with_bars": args.with_bars, "candidates": args.candidates_count,
-        "cards": args.cards, "calls": args.calls, "cost_usd": 0.0, "grade_ok": not args.grade_failed,
+        "cards": args.cards, "calls": args.calls, "cost_usd": cost_usd, "grade_ok": not args.grade_failed,
         "setup_hash": compute_setup_hash(cfg.llm_model), "model_id": args.model_id or cfg.llm_model,
     }
+    for attr in ("input_tokens", "output_tokens", "cached_tokens"):
+        val = getattr(args, attr, None)
+        if val is not None:
+            line[attr] = int(val)
     if args.critic_skipped:
         line["critic_skipped"] = True
     if args.note:
@@ -1631,7 +1637,7 @@ def cmd_log_run(args: argparse.Namespace) -> int:
         line["failed_step"] = args.failed_step
     path = _runs_path()
     kept = [r for r in selfcheck.read_jsonl(path)
-            if not (r.get("run_date") == run_date and r.get("runner") == "antigravity-workflow")]
+            if not (r.get("run_date") == run_date and r.get("runner") == runner)]
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("".join(json.dumps(r) + "\n" for r in kept + [line]), encoding="utf-8")
     print(json.dumps(line))
@@ -1927,6 +1933,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_log.add_argument("--candidates-count", type=int, default=0)
     p_log.add_argument("--cards", type=int, default=0)
     p_log.add_argument("--calls", type=int, default=0)
+    p_log.add_argument("--runner", default="antigravity-workflow")
+    p_log.add_argument("--cost-usd", type=float, default=0.0)
+    p_log.add_argument("--input-tokens", type=int, default=None)
+    p_log.add_argument("--output-tokens", type=int, default=None)
+    p_log.add_argument("--cached-tokens", type=int, default=None)
     p_log.add_argument("--model-id", default=None)
     p_log.add_argument("--critic-skipped", action="store_true")
     p_log.add_argument("--grade-failed", action="store_true")

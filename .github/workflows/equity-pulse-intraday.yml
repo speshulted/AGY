@@ -2,8 +2,8 @@ name: Equity Pulse Intraday Covered-Call & Setup Alerts
 
 on:
   schedule:
-    # 10:15 AM and 2:15 PM EST (15:15 & 19:15 UTC) Monday-Friday
-    - cron: '15 15,19 * * 1-5'
+    # Dual EDT (14:15, 18:15 UTC) and EST (15:15, 19:15 UTC) crons for 10:15 AM & 2:15 PM America/New_York; DST guard skips non-matching hours.
+    - cron: '15 14,15,18,19 * * 1-5'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -25,12 +25,37 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Check schedule DST guard and repo secrets
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HAS_SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT != '' }}
+        run: |
+          if [ "$EVENT_NAME" != "schedule" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$HAS_SEC_USER_AGENT" != "true" ]; then
+            echo "Scheduled run skipped: SEC_USER_AGENT secret is not configured on this repository."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          NY_HOUR="$(TZ=America/New_York date +%H)"
+          if [ "$NY_HOUR" != "10" ] && [ "$NY_HOUR" != "14" ]; then
+            echo "Scheduled run skipped by DST guard (America/New_York hour is $NY_HOUR, target is 10 or 14)."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "should_run=true" >> "$GITHUB_OUTPUT"
+
       - name: Checkout repository
+        if: steps.gate.outputs.should_run == 'true'
         uses: actions/checkout@v4
         with:
           persist-credentials: false
 
       - name: Set up Python 3.12
+        if: steps.gate.outputs.should_run == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -38,10 +63,12 @@ jobs:
           cache-dependency-path: equity-pulse/requirements.txt
 
       - name: Install dependencies
+        if: steps.gate.outputs.should_run == 'true'
         working-directory: equity-pulse
         run: python -m pip install -r requirements.txt
 
       - name: Restore Equity Pulse alert deduplication state
+        if: steps.gate.outputs.should_run == 'true'
         uses: actions/cache@v4
         with:
           path: |
@@ -53,6 +80,7 @@ jobs:
             ep-intraday-
 
       - name: Sync read-only Schwab data and check covered-call timing
+        if: steps.gate.outputs.should_run == 'true'
         working-directory: equity-pulse
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -79,3 +107,18 @@ jobs:
           if [ -f data/positions.csv ]; then
             python -m src.cli check-covered-calls $DRY
           fi
+
+      - name: Notify Discord on workflow failure
+        if: failure() && steps.gate.outputs.should_run == 'true'
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 -c "import json, os, urllib.request
+          url = os.environ.get('DISCORD_WEBHOOK_URL', '').strip()
+          if not url:
+              raise SystemExit(0)
+          msg = f\"Equity Pulse workflow FAILED: {os.environ.get('WORKFLOW_NAME')} — inspect logs: {os.environ.get('RUN_URL')}\"
+          req = urllib.request.Request(url, data=json.dumps({'content': msg}).encode('utf-8'), headers={'Content-Type': 'application/json', 'User-Agent': 'EquityPulseActions/1.0'})
+          urllib.request.urlopen(req, timeout=15).read()"
