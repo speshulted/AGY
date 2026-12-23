@@ -147,11 +147,13 @@ class CloudLlmClient:
                         ver_m = re.search(r"gemini-(\d+)(?:\.(\d+))?", low)
                         major = int(ver_m.group(1)) if ver_m else 0
                         minor = int(ver_m.group(2) or 0) if ver_m else 0
-                        # Prefer stable flash/pro (non-lite, non-preview bonus handled cleanly)
-                        tier = 2 if ("flash" in low and "lite" not in low) else (3 if "pro" in low else 1)
+                        # Prefer fast stable flash models first (avoid 20-min timeouts from heavy reasoning models),
+                        # then pro/other models as fallback.
+                        is_flash = "flash" in low and "lite" not in low
+                        tier = 4 if is_flash else (2 if "pro" in low else 1)
                         if "exp" in low or "preview" in low:
                             tier -= 1
-                        scored.append(((major, minor, tier), raw_name))
+                        scored.append(((tier, major, minor), raw_name))
                     scored.sort(key=lambda item: item[0], reverse=True)
                     found = [name for _, name in scored[:6]]
         except Exception:
@@ -159,15 +161,26 @@ class CloudLlmClient:
         self._discovered_gemini_models = found
         return found
 
-    def _gemini_once(self, model_name: str, system_prompt: str, user_prompt: str, max_tokens: int) -> str:
+    def _gemini_once(
+        self,
+        model_name: str,
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int,
+        *,
+        use_thinking_budget: bool = True,
+    ) -> str:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-        # Modern Gemini thinking models count reasoning tokens inside maxOutputTokens; keep floor high enough
-        # so visible Markdown output is never truncated to empty.
-        out_tokens = max(int(max_tokens), 4096)
+        # Modern Gemini thinking models count reasoning tokens inside maxOutputTokens; cap thinkingBudget
+        # and keep an 8192-token floor so visible Markdown output is never truncated to empty.
+        out_tokens = max(int(max_tokens) + 4096, 8192)
+        gen_cfg: dict[str, Any] = {"temperature": 0.2, "maxOutputTokens": out_tokens}
+        if use_thinking_budget:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 1024 if int(max_tokens) <= 3000 else 2048}
         body: dict[str, Any] = {
             "system_instruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-            "generationConfig": {"temperature": 0.2, "maxOutputTokens": out_tokens},
+            "generationConfig": gen_cfg,
         }
         resp = self.session.post(
             url,
@@ -176,6 +189,11 @@ class CloudLlmClient:
             timeout=self.timeout,
         )
         status = getattr(resp, "status_code", 200)
+        if status == 400 and use_thinking_budget:
+            # Some older/non-thinking Gemini models reject thinkingConfig; retry cleanly without it.
+            return self._gemini_once(
+                model_name, system_prompt, user_prompt, max_tokens, use_thinking_budget=False
+            )
         if status >= 400:
             api_msg = ""
             try:

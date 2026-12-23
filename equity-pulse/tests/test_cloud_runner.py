@@ -128,20 +128,21 @@ def test_gemini_client_discovers_live_models_when_static_models_return_404() -> 
                 200,
                 {
                     "models": [
-                        {"name": "models/gemini-4.0-flash", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/gemini-4-helium", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"]},
                         {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
                     ]
                 },
             )
 
         def post(self, url: str, **kw: Any) -> _Resp:
-            if "gemini-4.0-flash" in url:
+            if "gemini-3.8-flash" in url:
                 return _Resp(200, {"candidates": [{"content": {"parts": [{"text": "discovered ok"}]}}]})
             return _Resp(404, {"error": {"message": "retired"}})
 
     client = CloudLlmClient("gemini", "K", "old-model", session=_DiscoverSess(), retry_sleep=lambda _s: None)
     assert client.generate("sys", "usr") == "discovered ok"
-    assert client.active_model == "gemini-4.0-flash"
+    assert client.active_model == "gemini-3.8-flash"
 
 
 def test_discord_chunking_and_multipart_attachments(tmp_path: Path, monkeypatch) -> None:
