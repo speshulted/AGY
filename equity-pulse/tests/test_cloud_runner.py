@@ -62,6 +62,52 @@ def test_detect_llm_provider_and_rest_clients(monkeypatch) -> None:
     assert CloudLlmClient("anthropic", "K", "claude-sonnet-4-20250514", session=_Sess()).generate("sys", "usr") == "claude ok"
 
 
+def test_gemini_client_header_auth_thought_filtering_and_fallback() -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _Resp:
+        def __init__(self, status_code: int, body: dict[str, Any]) -> None:
+            self.status_code = status_code
+            self._body = body
+            self.text = json.dumps(body)
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._body
+
+    class _FallbackSess:
+        def post(self, url: str, **kw: Any) -> _Resp:
+            calls.append((url, kw))
+            assert "key=" not in url and not kw.get("params")
+            assert kw["headers"]["x-goog-api-key"] == "MY_SECRET_KEY"
+            if "bad-model" in url:
+                return _Resp(404, {"error": {"message": "models/bad-model is not found"}})
+            return _Resp(
+                200,
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {"text": "internal thought", "thought": True},
+                                    {"text": "final brief"},
+                                ]
+                            }
+                        }
+                    ]
+                },
+            )
+
+    client = CloudLlmClient("gemini", "MY_SECRET_KEY", "models/bad-model", session=_FallbackSess(), retry_sleep=lambda _s: None)
+    out = client.generate("sys", "usr", max_tokens=900)
+    assert out == "final brief"
+    assert client.active_model == "gemini-2.5-flash"
+    assert len(calls) == 2
+    assert "models/models/" not in calls[0][0]
+
+
 def test_discord_chunking_and_multipart_attachments(tmp_path: Path, monkeypatch) -> None:
     long_text = "\n".join(f"Line {i}: " + ("x" * 80) for i in range(40))
     chunks = _split_discord_chunks(long_text, limit=500)

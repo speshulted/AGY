@@ -20,6 +20,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -103,38 +104,88 @@ class CloudLlmClient:
         *,
         timeout: float = 120.0,
         session: requests.Session | None = None,
+        retry_sleep: Callable[[float], None] | None = None,
     ) -> None:
         self.provider = provider
         self.api_key = api_key
-        self.model = model
+        clean_model = str(model or "").strip().strip("'\"")
+        if provider == "gemini" and clean_model.startswith("models/"):
+            clean_model = clean_model[len("models/") :]
+        self.model = clean_model
+        self.active_model = clean_model
         self.timeout = float(timeout)
         self.session = session or requests.Session()
+        self._sleep = retry_sleep or time.sleep
+
+    def _gemini_once(self, model_name: str, system_prompt: str, user_prompt: str, max_tokens: int) -> str:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+        # Gemini 2.5 thinking models count reasoning tokens inside maxOutputTokens; keep floor high enough
+        # so visible Markdown output is never truncated to empty.
+        out_tokens = max(int(max_tokens), 4096) if "2.5" in model_name else int(max_tokens)
+        body: dict[str, Any] = {
+            "system_instruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            "generationConfig": {"temperature": 0.2, "maxOutputTokens": out_tokens},
+        }
+        resp = self.session.post(
+            url,
+            headers={"Content-Type": "application/json", "x-goog-api-key": self.api_key},
+            json=body,
+            timeout=self.timeout,
+        )
+        status = getattr(resp, "status_code", 200)
+        if status >= 400:
+            api_msg = ""
+            try:
+                err_obj = resp.json().get("error") or {}
+                api_msg = str(err_obj.get("message") or "")[:200]
+            except Exception:
+                api_msg = str(getattr(resp, "text", "") or "")[:200]
+            exc = requests.HTTPError(f"Gemini ({model_name}) HTTP {status}: {api_msg or 'request failed'}")
+            exc.response = resp  # type: ignore[assignment]
+            raise exc
+        resp.raise_for_status()
+        data = resp.json()
+        cands = data.get("candidates") or []
+        if not cands:
+            raise RuntimeError(f"Gemini ({model_name}) returned no candidates")
+        parts = ((cands[0].get("content") or {}).get("parts") or [])
+        text = "".join(str(p.get("text") or "") for p in parts if not p.get("thought")).strip()
+        if not text:
+            text = "".join(str(p.get("text") or "") for p in parts).strip()
+        if not text:
+            raise RuntimeError(f"Gemini ({model_name}) returned empty text")
+        self.active_model = model_name
+        return text
 
     def generate(self, system_prompt: str, user_prompt: str, *, max_tokens: int = 4096) -> str:
         if self.provider == "gemini":
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
-            body: dict[str, Any] = {
-                "system_instruction": {"parts": [{"text": system_prompt}]},
-                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                "generationConfig": {"temperature": 0.2, "maxOutputTokens": int(max_tokens)},
-            }
-            resp = self.session.post(
-                url,
-                params={"key": self.api_key},
-                headers={"Content-Type": "application/json"},
-                json=body,
-                timeout=self.timeout,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            cands = data.get("candidates") or []
-            if not cands:
-                raise RuntimeError("Gemini returned no candidates")
-            parts = ((cands[0].get("content") or {}).get("parts") or [])
-            text = "".join(str(p.get("text") or "") for p in parts).strip()
-            if not text:
-                raise RuntimeError("Gemini returned empty text")
-            return text
+            fallbacks = [m for m in ("gemini-2.5-flash", "gemini-2.0-flash") if m != self.model]
+            candidates = [self.model, *fallbacks] if self.model else fallbacks
+            last_err: Exception | None = None
+            for model_name in candidates:
+                for attempt in (0, 1):
+                    try:
+                        return self._gemini_once(model_name, system_prompt, user_prompt, max_tokens)
+                    except requests.HTTPError as exc:
+                        last_err = exc
+                        status = getattr(getattr(exc, "response", None), "status_code", 0)
+                        if status in (429, 503) and attempt == 0:
+                            self._sleep(2.0)
+                            continue
+                        if status in (400, 404, 429, 503):
+                            break  # try next fallback model
+                        raise RuntimeError(str(exc)) from None
+                    except requests.RequestException as exc:
+                        last_err = RuntimeError(f"Gemini ({model_name}) network error ({type(exc).__name__})")
+                        if attempt == 0:
+                            self._sleep(1.5)
+                            continue
+                        break
+                    except Exception as exc:
+                        last_err = exc
+                        break
+            raise RuntimeError(str(last_err) if last_err else "Gemini generation failed") from None
 
         if self.provider == "anthropic":
             url = "https://api.anthropic.com/v1/messages"
@@ -145,17 +196,20 @@ class CloudLlmClient:
                 "system": system_prompt,
                 "messages": [{"role": "user", "content": user_prompt}],
             }
-            resp = self.session.post(
-                url,
-                headers={
-                    "x-api-key": self.api_key,
-                    "anthropic-version": "2023-06-01",
-                    "content-type": "application/json",
-                },
-                json=body,
-                timeout=self.timeout,
-            )
-            resp.raise_for_status()
+            try:
+                resp = self.session.post(
+                    url,
+                    headers={
+                        "x-api-key": self.api_key,
+                        "anthropic-version": "2023-06-01",
+                        "content-type": "application/json",
+                    },
+                    json=body,
+                    timeout=self.timeout,
+                )
+                resp.raise_for_status()
+            except requests.RequestException as exc:
+                raise RuntimeError(f"Anthropic request failed ({type(exc).__name__})") from None
             data = resp.json()
             blocks = data.get("content") or []
             text = "".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text").strip()
@@ -372,6 +426,8 @@ def run_cloud_daily(
     rules_text = (repo / ".agents" / "AGENTS.md").read_text(encoding="utf-8")
     llm_calls = 0
     critic_skipped = False
+    llm_errors: list[str] = []
+    validator_errors: list[str] = []
 
     # Helper to load agent spec cleanly
     def _spec(name: str) -> str:
@@ -401,8 +457,8 @@ def run_cloud_daily(
             llm_calls += 1
             if ai_port and ai_port.strip():
                 port_text = _strip_code_fence(ai_port)
-        except Exception:
-            pass
+        except Exception as exc:
+            llm_errors.append(f"portfolio: {exc}")
 
     if not written:
         report_path.write_text(
@@ -451,7 +507,8 @@ def run_cloud_daily(
             try:
                 txt = llm.generate(_spec(spec_name) + "\n\n" + rules_text, user_p, max_tokens=2000)
                 return c, bool(txt and txt.strip()), _strip_code_fence(txt)
-            except Exception:
+            except Exception as exc:
+                llm_errors.append(f"analyst({c['ticker']}): {exc}")
                 return c, False, ""
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as ex:
@@ -475,7 +532,8 @@ def run_cloud_daily(
             )
             try:
                 return id(c), _strip_code_fence(llm.generate(debate_spec, up, max_tokens=900))
-            except Exception:
+            except Exception as exc:
+                llm_errors.append(f"debater({c['ticker']}): {exc}")
                 return id(c), ""
 
         debate_by_id: dict[int, str] = {}
@@ -541,7 +599,10 @@ def run_cloud_daily(
                 llm_calls += 1
                 report_path.write_text(fixed + "\n", encoding="utf-8")
                 ok_val, v_res = _repair_val()
-        except Exception:
+            if not ok_val:
+                validator_errors = [str(e) for e in (v_res.get("errors") or [])[:10]]
+        except Exception as exc:
+            llm_errors.append(f"critic: {exc}")
             ok_val = False
 
         if not ok_val:
@@ -578,9 +639,11 @@ def run_cloud_daily(
         "outcome": "brief" if cards else "all_rejected",
         "cards": cards,
         "llm_provider": provider,
-        "llm_model": model_id,
+        "llm_model": getattr(llm, "active_model", None) or model_id,
         "llm_calls": llm_calls,
         "critic_skipped": critic_skipped,
+        "llm_errors": llm_errors[:8],
+        "validator_errors": validator_errors[:8],
         "materialized": materialized,
         "report_path": str(report_path),
         "notify": _json_tail(n_out),
