@@ -211,10 +211,20 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     cache = MarketCacheStore()
     data_root = Path(cache.db_path).parent
     research_cache = ResearchCache(data_root / "research_cache.db")
+    from src.ingest.catalyst_intel import CatalystIntelStore, get_or_fetch_eps_revision
+    from src.ingest.ohlcv_store import (
+        OhlcvBarStore,
+        compute_earnings_move_stats,
+        fetch_incremental_ohlcv_snapshots,
+    )
+
+    catalyst_store = CatalystIntelStore(data_root / "catalyst_intel.db")
+    ohlcv_store = OhlcvBarStore(data_root / "ohlcv_bars.db")
     sec_client = SecEdgarClient()
     sec_client.cik_cache_path = data_root / "sec_ticker_map.json"  # saved copy, used when the SEC list download fails
     sec_client.frames_cache_dir = data_root / "sec_frames"
     sec_client.research_cache = research_cache
+    sec_client.catalyst_store = catalyst_store
 
     # Cache retention (fork Part B bug 6): run dates older than cache_keep_days are deleted before today's ingest.
     keep_days = int(_full_scan_setting("cache_keep_days", 45))
@@ -289,12 +299,23 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             f"downloading bulk OHLCV for {universe_size} (chunks of {cfg.ohlcv_chunk_size})...",
             file=sys.stderr,
         )
-        snapshots = fetch_bulk_ohlcv_snapshots(
-            ["SPY", "IWM"] + all_symbols,
-            exchange_map=exch_map,
-            chunk_size=cfg.ohlcv_chunk_size,
-            use_stooq_fallback=False,
-        )
+        if getattr(args, "no_ohlcv_cache", False):
+            snapshots = fetch_bulk_ohlcv_snapshots(
+                ["SPY", "IWM"] + all_symbols,
+                exchange_map=exch_map,
+                chunk_size=cfg.ohlcv_chunk_size,
+                use_stooq_fallback=False,
+            )
+        else:
+            snapshots, ohlcv_stats = fetch_incremental_ohlcv_snapshots(
+                ["SPY", "IWM"] + all_symbols,
+                ohlcv_store,
+                exchange_map=exch_map,
+                chunk_size=cfg.ohlcv_chunk_size,
+                as_of=as_of,
+            )
+            feeds["ohlcv_incremental"] = ohlcv_stats
+            ohlcv_store.prune_old_bars(keep_days=450, today=as_of)
         pass1_downloaded = len([s for s in all_symbols if s in snapshots])
 
         max_enrich = args.max_enrich if args.max_enrich and args.max_enrich > 0 else cfg.max_pass2_enrich
@@ -425,9 +446,25 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             yahoo_ok=bool(yahoo_ok and yf_session is not None),
         )
         if yahoo_ok:
-            earnings_sig.update(fetch_eps_revision(sym, session=yf_session))
+            earnings_sig.update(
+                get_or_fetch_eps_revision(
+                    sym,
+                    as_of,
+                    catalyst_store,
+                    fetcher=lambda s: fetch_eps_revision(s, session=yf_session),
+                )
+            )
         else:
-            earnings_sig["eps_revision_detail"] = "unknown: Yahoo was rate-limiting this run, so it was not asked"
+            cached_rev = catalyst_store.get_fresh_eps_revision(sym, as_of, max_age_days=7)
+            if cached_rev is not None:
+                earnings_sig.update(cached_rev)
+            else:
+                earnings_sig["eps_revision_detail"] = "unknown: Yahoo was rate-limiting this run, so it was not asked"
+        stored_erows = research_cache.get_earnings_history(sym, limit=8)
+        if stored_erows:
+            move_stats = compute_earnings_move_stats(ohlcv_store, sym, stored_erows)
+            if move_stats.get("events_measured"):
+                earnings_sig["historical_earnings_moves"] = move_stats
         reaction = earnings_reaction(snap.recent_ohlc, earnings_sig.get("last_earnings_date"),
                                      earnings_sig.get("last_earnings_hour"), earnings_sig.get("last_eps_surprise_pct"))
         snap.failed_earnings_reaction = bool(snap.failed_earnings_reaction or reaction.pop("failed_earnings_reaction"))
@@ -1174,21 +1211,43 @@ def cmd_enrich(args: argparse.Namespace) -> int:
         return 0
     deadline = time.monotonic() + float(args.budget_sec) if args.budget_sec else None
     research_cache = ResearchCache(path.parent / "research_cache.db")
+    from src.ingest.catalyst_intel import (
+        CatalystIntelStore,
+        fetch_or_cache_8k_summary,
+        get_or_fetch_company_news,
+    )
+
+    catalyst_store = CatalystIntelStore(path.parent / "catalyst_intel.db")
+    sec_client = SecEdgarClient()
+    sec_client.cik_cache_path = path.parent / "sec_ticker_map.json"
+    sec_client.frames_cache_dir = path.parent / "sec_frames"
+    sec_client.research_cache = research_cache
+    sec_client.catalyst_store = catalyst_store
     lp_fetcher = None
     if not skip_lp:
-        sec_client = SecEdgarClient()
-        sec_client.cik_cache_path = path.parent / "sec_ticker_map.json"
-        sec_client.frames_cache_dir = path.parent / "sec_frames"
-        sec_client.research_cache = research_cache
         lp_fetcher = lambda sym, cik=None: fetch_lazy_prices_for_ticker(
             sec_client, sym, cik=cik, research_cache=research_cache
         )
-    news_fetcher = lambda sym, end: fetch_finnhub_company_news(sym, end)
+    news_fetcher = lambda sym, end: get_or_fetch_company_news(
+        sym, end, catalyst_store, fetcher=fetch_finnhub_company_news
+    )
+
+    def _eight_k_fetcher(sym: str, cik: int | None, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not cik or not events:
+            return []
+        summaries: list[dict[str, Any]] = []
+        for ev in events[:2]:
+            res = fetch_or_cache_8k_summary(sec_client, catalyst_store, cik=int(cik), ticker=sym, event=ev)
+            if res is not None:
+                summaries.append(res)
+        return summaries
+
     enrich_candidates(
         path,
         give_up=(lambda: time.monotonic() > deadline) if deadline else None,
         lazy_prices_fetcher=lp_fetcher,
         news_fetcher=news_fetcher,
+        eight_k_fetcher=_eight_k_fetcher,
     )
     print(json.dumps({"enriched": True, "candidates": str(path), "lazy_prices": not skip_lp}))
     return 0
@@ -1206,6 +1265,21 @@ def cmd_portfolio_guard(args: argparse.Namespace) -> int:
         max_sector_pct=float(args.max_sector_pct),
     )
     print(json.dumps(out, indent=2))
+    return 0
+
+
+def cmd_factor_attribution(args: argparse.Namespace) -> int:
+    """Run local read-only factor attribution over `signal_ledger.db`."""
+    from src.attribution import build_factor_attribution, format_attribution_markdown
+
+    report = build_factor_attribution(
+        min_samples=int(args.min_samples),
+        use_shadow=bool(args.shadow),
+    )
+    if args.format == "json":
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_attribution_markdown(report))
     return 0
 
 
@@ -1590,6 +1664,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ingest.add_argument("--skip-ats", action="store_true", help="Skip FINRA weekly ATS dark-pool ingestion")
     p_ingest.add_argument("--skip-etfs", action="store_true", help="Skip Bucket 4 ETF & multi-asset sleeve ingestion")
     p_ingest.add_argument("--etf-only", action="store_true", help="Ingest only the Bucket 4 ETF & multi-asset sleeve + SPY/IWM")
+    p_ingest.add_argument("--no-ohlcv-cache", action="store_true", help="Bypass incremental local OHLCV bar store and force fresh 1y download")
     p_ingest.add_argument("--pass2-budget-sec", type=float, default=0,
                           help="Seconds for per-ticker enrichment before the lowest-ranked are dropped (default: universe.yaml)")
     p_ingest.set_defaults(func=cmd_ingest)
@@ -1770,6 +1845,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_as.add_argument("--out-md", default=None, help="Optional path for embeddable Markdown section (no H1 header)")
     p_as.add_argument("--out-json", default=None, help="Optional output JSON path")
     p_as.set_defaults(func=cmd_assess_performance)
+
+    p_fa = sub.add_parser("factor-attribution", help="Run local read-only factor attribution over signal_ledger.db")
+    p_fa.add_argument("--format", choices=["json", "md"], default="md", help="Output format (md or json)")
+    p_fa.add_argument("--min-samples", type=int, default=3, help="Minimum closed picks per cohort for recommendations")
+    p_fa.add_argument("--shadow", action="store_true", help="Analyze shadow_signals instead of live signals")
+    p_fa.set_defaults(func=cmd_factor_attribution)
 
     p_op = sub.add_parser("open-picks", help="List open recorded picks for the daily news check (JSON)")
     p_op.add_argument("--date", default=None)

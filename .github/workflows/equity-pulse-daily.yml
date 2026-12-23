@@ -52,6 +52,8 @@ jobs:
           path: |
             equity-pulse/data/signal_ledger.db
             equity-pulse/data/research_cache.db
+            equity-pulse/data/ohlcv_bars.db
+            equity-pulse/data/catalyst_intel.db
             equity-pulse/data/runs.jsonl
             equity-pulse/data/setups.jsonl
             equity-pulse/data/assessment_checkpoints.json
@@ -63,9 +65,9 @@ jobs:
             equity-pulse/data/sec_frames
             equity-pulse/data/finra_ats
             equity-pulse/data/finra_regsho
-          key: ep-state-${{ github.run_id }}
+          key: ep-state-v1-${{ github.ref_name }}-${{ github.run_id }}
           restore-keys: |
-            ep-state-
+            ep-state-v1-${{ github.ref_name }}-
 
       - name: Run full Equity Pulse cloud daily scan and send Discord brief
         working-directory: equity-pulse

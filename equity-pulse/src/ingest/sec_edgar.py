@@ -725,16 +725,19 @@ class SecEdgarClient:
         cik_cache_path: Path | None = None,
         frames_cache_dir: Path | None = None,
         research_cache: Any = None,
+        catalyst_store: Any = None,
     ) -> None:
         # Saved copy of the SEC ticker list: written on each good download, read when a download fails (14 days max)
         self.cik_cache_path = cik_cache_path
         self.frames_cache_dir = Path(frames_cache_dir) if frames_cache_dir else None
         self.research_cache = research_cache
+        self.catalyst_store = catalyst_store
         self.cik_map_source: str | None = None
         self.user_agent = user_agent or get_sec_user_agent()
         self.limiter = TokenBucketRateLimiter(rate_per_sec=rate_per_sec)
         self.timeout = timeout
         self.session = requests.Session()
+        self.session.max_redirects = 0
         self.session.headers.update({"User-Agent": self.user_agent, "Accept-Encoding": "gzip, deflate"})
         self._cik_map: dict[str, int] | None = None
         self._consecutive_403 = 0
@@ -753,6 +756,8 @@ class SecEdgarClient:
         for attempt in (1, 2):
             self.limiter.acquire()
             resp = self.session.get(url, timeout=self.timeout)
+            if 300 <= getattr(resp, "status_code", 200) < 400:
+                raise requests.TooManyRedirects("Redirects disabled for SEC EDGAR requests")
             if resp.status_code in self.RETRY_STATUSES and attempt == 1:
                 try:
                     pause = min(float(resp.headers.get("Retry-After") or self.RETRY_PAUSE_SEC), 30.0)
@@ -970,6 +975,14 @@ class SecEdgarClient:
         if self.research_cache and earnings_8k_rows:
             self.research_cache.upsert_earnings(ticker, earnings_8k_rows)
 
+        activist_stakes = None
+        if self.catalyst_store is not None:
+            from src.ingest.catalyst_intel import extract_and_cache_activist_stakes
+
+            activist_stakes = extract_and_cache_activist_stakes(
+                cik, ticker, sub, ref_date, self.catalyst_store
+            )
+
         has_shelf = bool(dilution_forms_found)
         baby_constrained, baby_cap = evaluate_baby_shelf(public_float_usd, has_shelf)
         dilution = DilutionShelfStatus(
@@ -1022,6 +1035,7 @@ class SecEdgarClient:
             "eight_k_events": [e.to_dict() for e in eight_k_events],
             "dilution": dilution.to_dict(),
             "fundamentals": fundamentals.to_dict(),
+            "activist_stakes": activist_stakes,
             "sec_urls": list(dict.fromkeys(sec_urls))[:10],
             "sec_status": "ok",
             "form4_status": form4_status,

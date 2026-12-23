@@ -233,8 +233,9 @@ def enrich_candidates(
     give_up: Callable[[], bool] | None = None,
     lazy_prices_fetcher: Callable[[str, int | None], dict[str, Any]] | None = None,
     news_fetcher: Callable[[str, date], list[dict[str, Any]]] | None = None,
+    eight_k_fetcher: Callable[[str, int | None, list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
 ) -> None:
-    """Add names, sector, relative returns, optional Lazy Prices 10-Q/10-K diff scores, and recent company news.
+    """Add names, sector, relative returns, optional Lazy Prices 10-Q/10-K diff scores, recent company news, and 8-K excerpts.
     `give_up()` is asked before each candidate; once it is true the rest are left without the fields and what was done is still saved."""
     path = Path(path)
     payload = json.loads(path.read_text(encoding="utf-8"))
@@ -243,6 +244,7 @@ def enrich_candidates(
         if any(k not in c for k in FIELDS)
         or (lazy_prices_fetcher is not None and not c.get("lazy_prices") and int(c.get("bucket", 1)) != 4)
         or (news_fetcher is not None and "recent_news" not in c and int(c.get("bucket", 1)) != 4)
+        or (eight_k_fetcher is not None and "eight_k_summaries" not in c and int(c.get("bucket", 1)) != 4)
     ]
     if not cands:
         return
@@ -329,6 +331,13 @@ def enrich_candidates(
                 c["recent_news"] = news_fetcher(t, end) or []
             except Exception:
                 c["recent_news"] = []
+        if eight_k_fetcher is not None and "eight_k_summaries" not in c and int(c.get("bucket", 1)) != 4:
+            cik = (c.get("sec") or {}).get("cik")
+            events = (c.get("sec") or {}).get("eight_k_events") or []
+            try:
+                c["eight_k_summaries"] = eight_k_fetcher(t, cik, events) if (cik and events) else []
+            except Exception:
+                c["eight_k_summaries"] = []
 
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
     try:

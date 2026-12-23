@@ -146,8 +146,11 @@ def _fetch_fred_latest(series_id: str, api_key: str, timeout: float = 10.0) -> f
         "sort_order": "desc",
         "limit": 5,
     }
-    resp = _http_get(url, params=params, timeout=timeout)
-    resp.raise_for_status()
+    try:
+        resp = _http_get(url, params=params, timeout=timeout)
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        raise requests.RequestException(f"FRED {series_id} request failed ({type(exc).__name__})") from None
     for obs in resp.json().get("observations", []):
         val = obs.get("value", ".")
         if val != ".":
@@ -294,8 +297,11 @@ _LIMITER = _MinuteLimiter()
 
 def _finnhub(path: str, api_key: str, timeout: float = 10.0, **params: Any) -> Any:
     _LIMITER.wait()
-    resp = _http_get(FINNHUB + path, params={**params, "token": api_key}, timeout=timeout)
-    resp.raise_for_status()
+    try:
+        resp = _http_get(FINNHUB + path, params={**params, "token": api_key}, timeout=timeout)
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        raise requests.RequestException(f"Finnhub {path} request failed ({type(exc).__name__})") from None
     return resp.json()
 
 
