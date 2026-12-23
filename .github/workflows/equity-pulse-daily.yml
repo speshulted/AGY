@@ -58,13 +58,13 @@ jobs:
 
       - name: Checkout repository
         if: steps.gate.outputs.should_run == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
       - name: Set up Python 3.12
         if: steps.gate.outputs.should_run == 'true'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
           cache: 'pip'
@@ -77,7 +77,7 @@ jobs:
 
       - name: Restore fast L1 workflow caches and private alert state
         if: steps.gate.outputs.should_run == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             equity-pulse/data/signal_ledger.db
@@ -155,7 +155,7 @@ jobs:
 
       - name: Stage public research state bundle between jobs
         if: success() && steps.gate.outputs.should_run == 'true' && inputs.smoke != true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ep-state-bundle
           path: /tmp/ep-state-bundle/*.tar.gz
@@ -186,12 +186,12 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -199,7 +199,7 @@ jobs:
         run: python -m pip install requests pyyaml python-dotenv
 
       - name: Download staged public research state bundle
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ep-state-bundle
           path: /tmp/ep-state-bundle

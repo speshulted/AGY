@@ -25,10 +25,14 @@ data/finra_regsho/
 data/sec_frames/
 data/portfolio_*.json
 data/positions.csv
+data/orders.csv
+data/reminders.json
 data/assessment_*.json
 data/assessment_checkpoints.json
 data/schwab_tokens.json
 data/schwab_*.json
 data/intraday_alerts_state.json
+data/covered_call_alerts_state.json
+data/llm_calls.jsonl
 reports/tos_watchlist_*.csv
 reports/tos_levels_*.ts

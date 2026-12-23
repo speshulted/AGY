@@ -305,10 +305,12 @@ def analyst_prompt(c: dict) -> str:
 
 async def analyst(c: dict):
     async with sem:
+        tier = "inherit" if int(c["bucket"]) == 3 else "flash"
         for attempt in (1, 2):
             try:
                 text = await agent(analyst_prompt(c), schema={"type": "string"},
-                                   role=f"Analyst {c['ticker']} (B{c['bucket']} {c['direction']})", type_name="self")
+                                   role=f"Analyst {c['ticker']} (B{c['bucket']} {c['direction']})",
+                                   type_name="self", model=tier)
                 if text and text.strip():
                     return c, True, text
             except Exception as exc:  # one retry, then the candidate is listed as write-up failed
@@ -325,7 +327,7 @@ async def open_picks_check():
             f"Follow the role spec in `{spec}` exactly (read it first). Do not edit any file. Return the bullets "
             "via finish.\n\n# open picks JSON\n```json\n"
             + _compact_json({"run_date": run_date, "open_picks": open_picks}) + "\n```\n",
-            schema={"type": "string"}, role="Open Picks News Check", type_name="self")
+            schema={"type": "string"}, role="Open Picks News Check", type_name="self", model="flash")
     except Exception as exc:
         log(f"warning: open-picks check failed: {exc}")
         return "The open picks could not be checked for news today."
@@ -358,7 +360,7 @@ async def portfolio_review():
             f"Follow the role spec in `{spec}` exactly (read it first). Do not edit any file. Return the "
             "Markdown body for `## Portfolio Action Plan` via finish (no `#`, `##`, or `###` headings).\n\n"
             "# portfolio JSON\n```json\n" + _compact_json(brief_input) + "\n```\n",
-            schema={"type": "string"}, role="Portfolio Action Plan Analyst", type_name="self")
+            schema={"type": "string"}, role="Portfolio Action Plan Analyst", type_name="self", model="flash")
         if text and text.strip():
             return text.strip()
     except Exception as exc:
@@ -429,6 +431,7 @@ else:
                     schema={"type": "string"},
                     role=f"Debater {c['ticker']} ({side_role})",
                     type_name="self",
+                    model="flash",
                 )
                 return id(c), (text or "").strip()
             except Exception as exc:

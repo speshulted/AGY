@@ -196,3 +196,44 @@ def test_cli_check_covered_calls_dry_run(tmp_path: Path, monkeypatch, capsys) ->
     assert out["status_counts"]["ADVANTAGEOUS_NOW"] == 1
     assert out["notification"]["new_alert_count"] == 1
     assert out["notification"]["symbols"] == ["VGNT"]
+
+
+def test_cli_check_covered_calls_fails_loudly_on_total_offline_outage(tmp_path: Path, monkeypatch, capsys) -> None:
+    pos_csv = tmp_path / "positions.csv"
+    pos_csv.write_text(
+        '"Positions for account Test as of 10:00 AM ET, 2026/12/18"\n\n'
+        '"Symbol","Description","Qty (Quantity)","Price","Mkt Val (Market Value)","Cost Basis","Gain $ (Gain/Loss $)","Gain % (Gain/Loss %)","% of Acct (% of Account)","Asset Type"\n'
+        '"VGNT","VERSIGENT LTD F","101","$49.00","$4,949.00","$4,282.80","$666.20","15.56%","100.00%","Equity"\n',
+        encoding="utf-8",
+    )
+    existing_port = tmp_path / "portfolio_2026-12-21.json"
+    existing_port.write_text('{"preserved": true}', encoding="utf-8")
+
+    offline_analysis = {
+        "run_date": "2026-12-21",
+        "core_positions": [
+            {"symbol": "VGNT", "price_source": "positions_csv", "live_price": 49.0, "avg_cost": 42.4},
+        ],
+        "risk_diagnostics": {"options_opportunities": []},
+    }
+    monkeypatch.setattr("src.portfolio.build_portfolio_analysis", lambda *a, **kw: offline_analysis)
+    monkeypatch.setattr(cli, "DATA_DIR", tmp_path)
+
+    rc = cli.main(
+        [
+            "check-covered-calls",
+            "--date",
+            "2026-12-21",
+            "--positions",
+            str(pos_csv),
+            "--state-file",
+            str(tmp_path / "state.json"),
+            "--save-portfolio",
+        ]
+    )
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is False
+    assert out["error"] == "live_market_fetch_failed"
+    assert out["live_priced_count"] == 0
+    assert json.loads(existing_port.read_text(encoding="utf-8")) == {"preserved": True}
