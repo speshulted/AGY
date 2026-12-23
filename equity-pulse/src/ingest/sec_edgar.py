@@ -723,9 +723,13 @@ class SecEdgarClient:
         rate_per_sec: float = 8.0,
         timeout: float = 15.0,
         cik_cache_path: Path | None = None,
+        frames_cache_dir: Path | None = None,
+        research_cache: Any = None,
     ) -> None:
         # Saved copy of the SEC ticker list: written on each good download, read when a download fails (14 days max)
         self.cik_cache_path = cik_cache_path
+        self.frames_cache_dir = Path(frames_cache_dir) if frames_cache_dir else None
+        self.research_cache = research_cache
         self.cik_map_source: str | None = None
         self.user_agent = user_agent or get_sec_user_agent()
         self.limiter = TokenBucketRateLimiter(rate_per_sec=rate_per_sec)
@@ -889,6 +893,8 @@ class SecEdgarClient:
         form4_fetched = 0
         form4_in_window = 0
         form4_errors = 0
+        latest_10qk_acc = ""
+        earnings_8k_rows: list[dict[str, Any]] = []
         for idx, form in enumerate(forms):
             fdate_str = dates[idx] if idx < len(dates) else ""
             try:
@@ -901,27 +907,44 @@ class SecEdgarClient:
             pdoc = primary_docs[idx] if idx < len(primary_docs) else ""
             url = f"https://www.sec.gov/Archives/edgar/data/{cik}/{acc_nodash}/{pdoc}" if acc_nodash and pdoc else ""
 
-            if form in {"8-K", "8-K/A"} and fdate >= cutoff_14d:
-                raw_items = items_list[idx] if idx < len(items_list) else []
-                if isinstance(raw_items, str):
-                    raw_items = [x.strip() for x in raw_items.split(",") if x.strip()]
-                ev = EightKEvent(
-                    filing_date=fdate_str,
-                    items=list(raw_items),
-                    sentiment=classify_8k_items(list(raw_items)),
-                    filing_url=url,
-                )
-                eight_k_events.append(ev)
-                if url:
-                    sec_urls.append(url)
-                if fdate >= cutoff_24h:
-                    has_recent_24h = True
+            if not latest_10qk_acc and form.upper() in {"10-Q", "10-K", "10-Q/A", "10-K/A"} and acc:
+                latest_10qk_acc = acc
+
+            if form in {"8-K", "8-K/A"}:
+                raw_items_all = items_list[idx] if idx < len(items_list) else []
+                if isinstance(raw_items_all, str):
+                    raw_items_all = [x.strip() for x in raw_items_all.split(",") if x.strip()]
+                if "2.02" in raw_items_all and len(earnings_8k_rows) < 6:
+                    earnings_8k_rows.append(
+                        {"period_date": fdate_str, "report_date": fdate_str, "source": "sec_8k_2.02"}
+                    )
+                if fdate >= cutoff_14d:
+                    ev = EightKEvent(
+                        filing_date=fdate_str,
+                        items=list(raw_items_all),
+                        sentiment=classify_8k_items(list(raw_items_all)),
+                        filing_url=url,
+                    )
+                    eight_k_events.append(ev)
+                    if url:
+                        sec_urls.append(url)
+                    if fdate >= cutoff_24h:
+                        has_recent_24h = True
 
             elif form == "4" and fdate >= cutoff_14d:
                 form4_in_window += 1
                 if fdate >= cutoff_24h:
                     has_recent_24h = True
                 if form4_fetched + form4_errors < max_form4_xmls and url:
+                    cached_f4 = self.research_cache.get_form4(acc) if (self.research_cache and acc) else None
+                    if cached_f4 is not None:
+                        try:
+                            form4_txs.extend(Form4Transaction(**row) for row in cached_f4)
+                            sec_urls.append(url)
+                            form4_fetched += 1
+                            continue
+                        except TypeError:
+                            pass
                     # Strip XSLT prefix (e.g. xslF345X05/form4.xml -> form4.xml) to fetch raw XML
                     raw_doc = pdoc.split("/")[-1]
                     raw_xml_url = f"https://www.sec.gov/Archives/edgar/data/{cik}/{acc_nodash}/{raw_doc}"
@@ -929,6 +952,8 @@ class SecEdgarClient:
                         xml_resp = self._get(raw_xml_url)
                         parsed = parse_form4_xml(xml_resp.text, filing_url=url)
                         form4_txs.extend(parsed)
+                        if self.research_cache and acc:
+                            self.research_cache.put_form4(acc, url, [t.to_dict() for t in parsed])
                         sec_urls.append(url)
                         form4_fetched += 1
                     except Exception:
@@ -941,6 +966,9 @@ class SecEdgarClient:
                 if url:
                     dilution_urls.append(url)
                     sec_urls.append(url)
+
+        if self.research_cache and earnings_8k_rows:
+            self.research_cache.upsert_earnings(ticker, earnings_8k_rows)
 
         has_shelf = bool(dilution_forms_found)
         baby_constrained, baby_cap = evaluate_baby_shelf(public_float_usd, has_shelf)
@@ -955,13 +983,25 @@ class SecEdgarClient:
 
         fundamentals = XbrlFundamentals()
         fundamentals_status = "ok"
-        try:
-            facts = self.fetch_companyfacts(cik)
-            fundamentals = extract_xbrl_fundamentals(facts, market_cap=market_cap, ref_price=ref_price)
+        cached_fund = (
+            self.research_cache.get_companyfacts_fundamentals(cik, latest_10qk_acc)
+            if (self.research_cache and latest_10qk_acc)
+            else None
+        )
+        if cached_fund is not None:
+            fundamentals = _refresh_fundamentals_market_ratios(cached_fund, market_cap=market_cap, ref_price=ref_price)
             if fundamentals.ttm_revenue is None and fundamentals.total_assets is None:
                 fundamentals_status = "no usable XBRL figures in the company's filings"
-        except Exception as exc:
-            fundamentals_status = f"XBRL companyfacts fetch failed: {type(exc).__name__}"
+        else:
+            try:
+                facts = self.fetch_companyfacts(cik)
+                fundamentals = extract_xbrl_fundamentals(facts, market_cap=market_cap, ref_price=ref_price)
+                if fundamentals.ttm_revenue is None and fundamentals.total_assets is None:
+                    fundamentals_status = "no usable XBRL figures in the company's filings"
+                elif self.research_cache and latest_10qk_acc:
+                    self.research_cache.put_companyfacts_fundamentals(cik, latest_10qk_acc, fundamentals.to_dict())
+            except Exception as exc:
+                fundamentals_status = f"XBRL companyfacts fetch failed: {type(exc).__name__}"
 
         if form4_in_window == 0:
             form4_status = "no Form 4 filed in the last 14 days"
@@ -1006,13 +1046,14 @@ class SecEdgarClient:
             prior: dict[int, float] = {}
             for tag in self.REVENUE_FRAME_TAGS:
                 for (yy, sink) in ((year, cur), (year - 1, prior)):
-                    data = self._get(self.FRAMES_URL.format(tag=tag, period=f"CY{yy}Q{q}")).json()
+                    period_key = f"CY{yy}Q{q}"
+                    data = self._load_or_fetch_frame(tag, period_key, as_of, settled=(yy < year))
                     for row in data.get("data", []):
                         cik = row.get("cik")
                         if cik is not None and row.get("val") is not None and int(cik) not in sink:
                             sink[int(cik)] = float(row["val"])
         except Exception as exc:
-            print(f"warning: SEC revenue frames unavailable: {exc}", file=sys.stderr)
+            print(f"warning: SEC revenue frames unavailable: {type(exc).__name__}", file=sys.stderr)
             return {}
         for cik, rev in cur.items():
             p = prior.get(cik)
@@ -1023,6 +1064,83 @@ class SecEdgarClient:
                 "yoy": ((rev - p) / abs(p)) if p not in (None, 0) else None,
             }
         return out
+
+    def _load_or_fetch_frame(
+        self,
+        tag: str,
+        period_key: str,
+        as_of: dt.date,
+        *,
+        settled: bool = False,
+        ttl_days: int = 7,
+    ) -> dict[str, Any]:
+        """Cache SEC XBRL frame JSONs on disk (7-day TTL for latest quarter; permanent for prior-year quarter)."""
+        saved = self.frames_cache_dir / f"frame_{tag}_{period_key}.json" if self.frames_cache_dir else None
+        if saved is not None and saved.exists():
+            try:
+                wrapper = json.loads(saved.read_text(encoding="utf-8"))
+                fetched_str = str(wrapper.get("fetched") or "")
+                payload = wrapper.get("payload")
+                if isinstance(payload, dict):
+                    if settled:
+                        return payload
+                    if fetched_str and (as_of - dt.date.fromisoformat(fetched_str[:10])).days <= ttl_days:
+                        return payload
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                pass
+        payload = self._get(self.FRAMES_URL.format(tag=tag, period=period_key)).json()
+        if saved is not None and isinstance(payload, dict):
+            try:
+                saved.parent.mkdir(parents=True, exist_ok=True)
+                tmp = saved.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps({"fetched": as_of.isoformat(), "payload": payload}), encoding="utf-8")
+                tmp.replace(saved)
+            except OSError:
+                pass
+        return payload
+
+
+def _refresh_fundamentals_market_ratios(
+    raw: dict[str, Any],
+    *,
+    market_cap: float | None = None,
+    ref_price: float | None = None,
+) -> XbrlFundamentals:
+    """Recompute price-dependent ratios (derived market cap, EV, Altman Z) on cached XBRL fundamentals."""
+    valid_fields = set(XbrlFundamentals.__dataclass_fields__.keys())
+    clean = {k: v for k, v in raw.items() if k in valid_fields}
+    f = XbrlFundamentals(**clean)
+    derived_mcap = (
+        round(f.shares_outstanding * ref_price, 2)
+        if f.shares_outstanding is not None and ref_price is not None and ref_price > 0
+        else None
+    )
+    effective_mcap = market_cap if market_cap is not None else derived_mcap
+    f.derived_market_cap = derived_mcap
+    f.derived_enterprise_value = (
+        round(effective_mcap + (f.net_debt or 0.0), 2) if effective_mcap is not None else None
+    )
+    if (
+        f.total_assets not in (None, 0)
+        and f.total_liabilities not in (None, 0)
+        and f.current_assets is not None
+        and f.current_liabilities is not None
+        and f.retained_earnings is not None
+        and f.ebit is not None
+        and f.ttm_revenue is not None
+        and effective_mcap is not None
+    ):
+        wc = f.current_assets - f.current_liabilities
+        f.altman_z = (
+            1.2 * (wc / f.total_assets)
+            + 1.4 * (f.retained_earnings / f.total_assets)
+            + 3.3 * (f.ebit / f.total_assets)
+            + 0.6 * (effective_mcap / f.total_liabilities)
+            + 1.0 * (f.ttm_revenue / f.total_assets)
+        )
+    else:
+        f.altman_z = None
+    return f
 
 
 def latest_reported_calendar_quarter(as_of: dt.date, filing_lag_days: int = 50) -> tuple[int, int]:

@@ -22,6 +22,7 @@ DATA_DIR = Path(os.environ["EP_DATA_DIR"]) if os.environ.get("EP_DATA_DIR") else
 REPORTS_DIR = Path(os.environ["EP_REPORTS_DIR"]) if os.environ.get("EP_REPORTS_DIR") else PROJECT_ROOT / "reports"
 CACHE_DB_PATH = DATA_DIR / "market_cache.db"
 LEDGER_DB_PATH = DATA_DIR / "signal_ledger.db"
+RESEARCH_CACHE_DB_PATH = DATA_DIR / "research_cache.db"
 
 
 @dataclass(frozen=True)

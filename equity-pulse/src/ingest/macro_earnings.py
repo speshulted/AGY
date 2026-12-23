@@ -36,9 +36,105 @@ class MacroContext:
     notes: list[str] | None = None
     vix_source: str | None = None   # "yahoo ^VIX" | "FRED VIXCLS" | None (unavailable; see notes)
     vix_as_of: str | None = None
+    hy_credit_spread: float | None = None        # FRED BAMLH0A0HYM2 (US High Yield OAS, %)
+    yield_curve_2s10s: float | None = None       # FRED T10Y2Y (10Y - 2Y Treasury spread, %)
+    usd_broad_index: float | None = None         # FRED DTWEXBGS (Nominal Broad US Dollar Index)
+    hy_spread_percentile_1y: float | None = None
+    credit_stress: bool = False                  # True when HY OAS >= 4.5%
+    upcoming_macro_events: list[dict[str, Any]] | None = None
+    market_breadth: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+# Scheduled high-impact U.S. macro release dates (FOMC rate decisions, CPI, PCE) for 2025-2027.
+# NFP (Employment Situation) is computed deterministically as the first Friday of each month.
+_KNOWN_MACRO_DATES: tuple[tuple[str, str, str], ...] = (
+    # 2026 FOMC Rate Decisions (2:00 PM ET)
+    ("2026-01-28", "FOMC Rate Decision", "14:00 ET"),
+    ("2026-03-18", "FOMC Rate Decision", "14:00 ET"),
+    ("2026-04-29", "FOMC Rate Decision", "14:00 ET"),
+    ("2026-06-17", "FOMC Rate Decision", "14:00 ET"),
+    ("2026-07-29", "FOMC Rate Decision", "14:00 ET"),
+    ("2026-09-16", "FOMC Rate Decision", "14:00 ET"),
+    ("2026-10-28", "FOMC Rate Decision", "14:00 ET"),
+    ("2026-12-09", "FOMC Rate Decision", "14:00 ET"),
+    # 2027 FOMC Rate Decisions (2:00 PM ET)
+    ("2027-01-27", "FOMC Rate Decision", "14:00 ET"),
+    ("2027-03-17", "FOMC Rate Decision", "14:00 ET"),
+    ("2027-04-28", "FOMC Rate Decision", "14:00 ET"),
+    ("2027-06-09", "FOMC Rate Decision", "14:00 ET"),
+    ("2027-07-28", "FOMC Rate Decision", "14:00 ET"),
+    ("2027-09-15", "FOMC Rate Decision", "14:00 ET"),
+    ("2027-10-27", "FOMC Rate Decision", "14:00 ET"),
+    ("2027-12-08", "FOMC Rate Decision", "14:00 ET"),
+    # Late 2026 - 2027 CPI & PCE Releases (8:30 AM ET)
+    ("2026-12-10", "US CPI Inflation", "08:30 ET"),
+    ("2026-12-23", "US PCE Inflation", "08:30 ET"),
+    ("2027-01-13", "US CPI Inflation", "08:30 ET"),
+    ("2027-01-29", "US PCE Inflation", "08:30 ET"),
+    ("2027-02-10", "US CPI Inflation", "08:30 ET"),
+    ("2027-02-26", "US PCE Inflation", "08:30 ET"),
+    ("2027-03-10", "US CPI Inflation", "08:30 ET"),
+    ("2027-03-26", "US PCE Inflation", "08:30 ET"),
+    ("2027-04-13", "US CPI Inflation", "08:30 ET"),
+    ("2027-04-30", "US PCE Inflation", "08:30 ET"),
+    ("2027-05-12", "US CPI Inflation", "08:30 ET"),
+    ("2027-05-28", "US PCE Inflation", "08:30 ET"),
+    ("2027-06-10", "US CPI Inflation", "08:30 ET"),
+    ("2027-06-25", "US PCE Inflation", "08:30 ET"),
+    ("2027-07-14", "US CPI Inflation", "08:30 ET"),
+    ("2027-07-30", "US PCE Inflation", "08:30 ET"),
+    ("2027-08-11", "US CPI Inflation", "08:30 ET"),
+    ("2027-08-27", "US PCE Inflation", "08:30 ET"),
+    ("2027-09-14", "US CPI Inflation", "08:30 ET"),
+    ("2027-09-30", "US PCE Inflation", "08:30 ET"),
+    ("2027-10-13", "US CPI Inflation", "08:30 ET"),
+    ("2027-10-29", "US PCE Inflation", "08:30 ET"),
+    ("2027-11-10", "US CPI Inflation", "08:30 ET"),
+    ("2027-11-24", "US PCE Inflation", "08:30 ET"),
+    ("2027-12-10", "US CPI Inflation", "08:30 ET"),
+    ("2027-12-23", "US PCE Inflation", "08:30 ET"),
+)
+
+
+def _first_friday(year: int, month: int) -> dt.date:
+    d = dt.date(year, month, 1)
+    offset = (4 - d.weekday()) % 7
+    return d + dt.timedelta(days=offset)
+
+
+def get_upcoming_macro_events(as_of: dt.date, horizon_days: int = 3) -> list[dict[str, Any]]:
+    """Return scheduled high-impact U.S. macro releases (FOMC, CPI, PCE, NFP) within `horizon_days` calendar days."""
+    events: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    end = as_of + dt.timedelta(days=max(0, horizon_days))
+
+    for date_str, label, release_time in _KNOWN_MACRO_DATES:
+        d = dt.date.fromisoformat(date_str)
+        if as_of <= d <= end:
+            events.append({"date": date_str, "event": label, "time": release_time, "days_away": (d - as_of).days})
+            seen.add((date_str, label))
+
+    # Deterministic Nonfarm Payrolls (first Friday of month; shifted to second Friday if Jan 1 is Friday)
+    for delta_month in (0, 1):
+        y = as_of.year + (as_of.month - 1 + delta_month) // 12
+        m = (as_of.month - 1 + delta_month) % 12 + 1
+        nfp = _first_friday(y, m)
+        if m == 1 and nfp.day == 1:
+            nfp = nfp + dt.timedelta(days=7)
+        if as_of <= nfp <= end:
+            d_str = nfp.isoformat()
+            if (d_str, "US Nonfarm Payrolls (NFP)") not in seen:
+                events.append({
+                    "date": d_str,
+                    "event": "US Nonfarm Payrolls (NFP)",
+                    "time": "08:30 ET",
+                    "days_away": (nfp - as_of).days,
+                })
+    events.sort(key=lambda e: (e["date"], e["event"]))
+    return events
 
 
 def _fetch_fred_latest(series_id: str, api_key: str, timeout: float = 10.0) -> float | None:
@@ -86,8 +182,11 @@ def fetch_macro_context(
     iwm_close: float | None = None,
     iwm_sma50: float | None = None,
     vix_fetcher: Callable[[], tuple[float | None, str | None]] | None = None,
+    research_cache: Any = None,
+    market_breadth: dict[str, Any] | None = None,
 ) -> MacroContext:
-    """Regime: VIX (Yahoo, else FRED), 10-year yield (FRED when keyed) and IWM vs its 50-day average.
+    """Regime: VIX (Yahoo, else FRED), 10Y yield, HY credit spread, 2s10s curve, USD index (FRED when keyed),
+    IWM vs 50-day SMA, scheduled macro event guard, and optional 5,000-stock breadth.
     Choppy = VIX above 25 or IWM below its 50-day average."""
     load_env()
     fred_key = os.getenv("FRED_API_KEY", "").strip()
@@ -95,6 +194,10 @@ def fetch_macro_context(
     vix_source: str | None = None
     vix_as_of: str | None = None
     dgs10: float | None = None
+    hy_spread: float | None = None
+    curve_2s10s: float | None = None
+    usd_idx: float | None = None
+    hy_pct_1y: float | None = None
     notes: list[str] = []
 
     try:
@@ -110,17 +213,37 @@ def fetch_macro_context(
                 vix_source = "FRED VIXCLS" if vix is not None else None
             except Exception as exc:
                 notes.append(f"FRED VIXCLS unavailable: {type(exc).__name__}")
-        try:
-            dgs10 = _fetch_fred_latest("DGS10", fred_key)
-        except Exception as exc:
-            notes.append(f"FRED DGS10 unavailable: {type(exc).__name__}")
+        for series_id, label in (
+            ("DGS10", "DGS10"),
+            ("BAMLH0A0HYM2", "BAMLH0A0HYM2"),
+            ("T10Y2Y", "T10Y2Y"),
+            ("DTWEXBGS", "DTWEXBGS"),
+        ):
+            try:
+                val = _fetch_fred_latest(series_id, fred_key)
+                if series_id == "DGS10":
+                    dgs10 = val
+                elif series_id == "BAMLH0A0HYM2":
+                    hy_spread = val
+                elif series_id == "T10Y2Y":
+                    curve_2s10s = val
+                elif series_id == "DTWEXBGS":
+                    usd_idx = val
+                if val is not None and research_cache is not None:
+                    research_cache.record_macro(series_id, as_of, val)
+            except Exception as exc:
+                notes.append(f"FRED {label} unavailable: {type(exc).__name__}")
+        if hy_spread is not None and research_cache is not None:
+            hy_pct_1y = research_cache.macro_percentile("BAMLH0A0HYM2", hy_spread, as_of).get("percentile_1y")
     else:
-        notes.append("FRED_API_KEY not set; no 10-year yield.")
+        notes.append("FRED_API_KEY not set; no 10-year yield or credit spreads.")
     if vix is None:
         notes.append("VIX unavailable from Yahoo and FRED; the regime uses the IWM trend only.")
 
     iwm_below = bool(iwm_close is not None and iwm_sma50 is not None and iwm_close < iwm_sma50)
+    credit_stress = bool(hy_spread is not None and hy_spread >= 4.5)
     choppy = bool((vix is not None and vix > 25.0) or iwm_below)
+    upcoming_events = get_upcoming_macro_events(as_of, horizon_days=3)
     return MacroContext(
         as_of=as_of.isoformat(),
         vix=vix,
@@ -132,6 +255,13 @@ def fetch_macro_context(
         notes=notes,
         vix_source=vix_source,
         vix_as_of=vix_as_of,
+        hy_credit_spread=hy_spread,
+        yield_curve_2s10s=curve_2s10s,
+        usd_broad_index=usd_idx,
+        hy_spread_percentile_1y=hy_pct_1y,
+        credit_stress=credit_stress,
+        upcoming_macro_events=upcoming_events,
+        market_breadth=market_breadth,
     )
 
 
@@ -174,15 +304,19 @@ def finnhub_key() -> str:
     return os.getenv("FINNHUB_API_KEY", "").strip()
 
 
-def fetch_finnhub_calendar_bulk(as_of: dt.date, window_days: int = 7) -> dict[str, list[dict[str, Any]]] | None:
-    """Every company's earnings events from as_of-100d to as_of+45d, in 7-day windows (about 21 calls a run instead
-    of one per ticker). {SYMBOL: [events]}; None when no key. A failed window is skipped (its tickers fall back to a
-    per-ticker call)."""
+def fetch_finnhub_calendar_bulk(
+    as_of: dt.date,
+    window_days: int = 7,
+    lookback_days: int = LOOKBACK_DAYS,
+) -> dict[str, list[dict[str, Any]]] | None:
+    """Every company's earnings events from as_of-lookback_days to as_of+45d, in 7-day windows.
+    When `research_cache` persists historical quarters, pass `lookback_days=7` (~8 calls instead of ~21).
+    {SYMBOL: [events]}; None when no key."""
     key = finnhub_key()
     if not key:
         return None
     out: dict[str, list[dict[str, Any]]] = {}
-    start = as_of - dt.timedelta(days=LOOKBACK_DAYS)
+    start = as_of - dt.timedelta(days=max(0, lookback_days))
     end = as_of + dt.timedelta(days=LOOKAHEAD_DAYS)
     failed = 0
     while start <= end:
@@ -381,4 +515,179 @@ def earnings_reaction(
         failed_earnings_reaction=bool((gap >= FAILED_GAP and day["close"] < prior) or (beat and ret <= FAILED_DROP)),
         is_pead=bool(beat and ret >= PEAD_MOVE and last["close"] > prior),
     )
+    return out
+
+
+# --- Historical earnings backfill (Finnhub /stock/earnings + Yahoo earnings_history) & Company News ----------------
+
+def fetch_finnhub_stock_earnings(ticker: str, limit: int = 4, timeout: float = 10.0) -> list[dict[str, Any]]:
+    """Fetch last `limit` historical quarterly EPS surprises from Finnhub `/stock/earnings` (free tier)."""
+    key = finnhub_key()
+    if not key:
+        return []
+    try:
+        rows = _finnhub("/stock/earnings", key, timeout=timeout, symbol=ticker.upper(), limit=int(limit))
+    except Exception:
+        return []
+    if not isinstance(rows, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        period = str(item.get("period") or "").strip()[:10]
+        if len(period) != 10:
+            continue
+        out.append({
+            "period_date": period,
+            "report_date": None,
+            "eps_actual": item.get("actual"),
+            "eps_estimate": item.get("estimate"),
+            "surprise_pct": item.get("surprisePercent"),
+            "source": "finnhub_stock_earnings",
+        })
+    return out
+
+
+def fetch_yahoo_earnings_history(ticker: str, session: Any = None) -> list[dict[str, Any]]:
+    """Fetch last 4 historical quarterly EPS actual/estimate/surprise rows from Yahoo `earnings_history`."""
+    try:
+        import yfinance as yf
+
+        tk = yf.Ticker(ticker, session=session) if session is not None else yf.Ticker(ticker)
+        df = getattr(tk, "earnings_history", None)
+        if df is None or getattr(df, "empty", True):
+            return []
+        out: list[dict[str, Any]] = []
+        for idx, row in df.iterrows():
+            period = str(idx)[:10]
+            if len(period) != 10:
+                continue
+            sp = row.get("surprisePercent")
+            surprise_pct = round(float(sp) * 100.0, 2) if sp is not None and sp == sp else None
+            out.append({
+                "period_date": period,
+                "report_date": None,
+                "eps_actual": row.get("epsActual"),
+                "eps_estimate": row.get("epsEstimate"),
+                "surprise_pct": surprise_pct,
+                "source": "yahoo_earnings_history",
+            })
+        return out
+    except Exception:
+        return []
+
+
+def enrich_earnings_with_history(
+    ticker: str,
+    sig: dict[str, Any],
+    as_of: dt.date,
+    *,
+    research_cache: Any = None,
+    yf_session: Any = None,
+    yahoo_ok: bool = True,
+) -> dict[str, Any]:
+    """Persist observed earnings reports in `research_cache`, backfill missing prior quarters from Finnhub/Yahoo,
+    and attach multi-quarter beat streak metrics (`beat_streak`, `beats_in_last_4`, `avg_surprise_pct_4q`)."""
+    if research_cache is None:
+        return sig
+
+    seed_rows: list[dict[str, Any]] = []
+    if sig.get("last_earnings_date"):
+        seed_rows.append({
+            "period_date": sig["last_earnings_date"],
+            "report_date": sig["last_earnings_date"],
+            "eps_actual": sig.get("last_eps_actual"),
+            "eps_estimate": sig.get("last_eps_estimate"),
+            "surprise_pct": sig.get("last_eps_surprise_pct"),
+            "report_hour": sig.get("last_earnings_hour"),
+            "source": sig.get("source") or "finnhub",
+        })
+    if sig.get("next_earnings_date"):
+        seed_rows.append({
+            "period_date": sig["next_earnings_date"],
+            "report_date": sig["next_earnings_date"],
+            "report_hour": sig.get("next_earnings_hour"),
+            "source": sig.get("earnings_date_source") or sig.get("source") or "finnhub",
+        })
+    if seed_rows:
+        research_cache.upsert_earnings(ticker, seed_rows)
+
+    existing = research_cache.get_earnings_history(ticker, limit=6)
+    scored_past = [r for r in existing if r.get("eps_actual") is not None]
+    if len(scored_past) < 4:
+        backfill = fetch_finnhub_stock_earnings(ticker, limit=4)
+        if not backfill and yahoo_ok:
+            backfill = fetch_yahoo_earnings_history(ticker, session=yf_session)
+        if backfill:
+            research_cache.upsert_earnings(ticker, backfill)
+
+    summary = research_cache.summarize_earnings_persistence(ticker, as_of)
+    for k in ("last_earnings_date", "last_earnings_hour", "last_eps_actual", "last_eps_estimate", "last_eps_surprise_pct"):
+        if sig.get(k) is None and summary.get(k) is not None:
+            sig[k] = summary[k]
+    if not sig.get("earnings_date_known") and summary.get("next_earnings_date"):
+        sig["next_earnings_date"] = summary["next_earnings_date"]
+        sig["next_earnings_hour"] = summary.get("next_earnings_hour")
+        sig["days_to_earnings"] = summary.get("days_to_earnings")
+        sig["earnings_date_known"] = True
+        sig["earnings_date_status"] = "known"
+        sig["earnings_date_source"] = "research_cache"
+    sig["quarters_tracked"] = summary.get("quarters_tracked", 0)
+    sig["beat_streak"] = summary.get("beat_streak", 0)
+    sig["beats_in_last_4"] = summary.get("beats_in_last_4", 0)
+    sig["avg_surprise_pct_4q"] = summary.get("avg_surprise_pct_4q")
+    return sig
+
+
+def fetch_finnhub_company_news(
+    ticker: str,
+    as_of: dt.date,
+    *,
+    lookback_days: int = 7,
+    max_items: int = 5,
+    timeout: float = 10.0,
+) -> list[dict[str, Any]]:
+    """Fetch recent company news headlines via Finnhub `/company-news` (free with `FINNHUB_API_KEY`)."""
+    key = finnhub_key()
+    if not key:
+        return []
+    start = (as_of - dt.timedelta(days=max(1, lookback_days))).isoformat()
+    end = as_of.isoformat()
+    try:
+        rows = _finnhub(
+            "/company-news",
+            key,
+            timeout=timeout,
+            symbol=ticker.upper(),
+            **{"from": start, "to": end},
+        )
+    except Exception:
+        return []
+    if not isinstance(rows, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen_headlines: set[str] = set()
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        headline = str(item.get("headline") or "").strip()
+        if not headline:
+            continue
+        norm = headline.lower()
+        if norm in seen_headlines:
+            continue
+        seen_headlines.add(norm)
+        ts = item.get("datetime")
+        pub_date = None
+        if isinstance(ts, (int, float)) and ts > 0:
+            pub_date = dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc).date().isoformat()
+        out.append({
+            "date": pub_date or end,
+            "headline": headline[:220],
+            "source": str(item.get("source") or "").strip()[:60] or None,
+            "url": str(item.get("url") or "").strip() or None,
+        })
+        if len(out) >= max_items:
+            break
     return out

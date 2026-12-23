@@ -320,11 +320,95 @@ def fetch_bulk_ohlcv_snapshots(
     return snapshots
 
 
+def compute_market_breadth(snapshots: dict[str, MarketSnapshot]) -> dict[str, Any]:
+    """Compute true U.S. equity market breadth from the Pass-1 universe snapshots (zero extra API calls)."""
+    evaluated = 0
+    sma50_total = sma50_above = 0
+    sma200_total = sma200_above = 0
+    advancers = decliners = unchanged = 0
+    near_52w_high = near_52w_low = 0
+
+    for snap in snapshots.values():
+        if snap is None or snap.close is None or snap.close <= 0:
+            continue
+        evaluated += 1
+        if snap.prev_close is not None and snap.prev_close > 0:
+            if snap.close > snap.prev_close:
+                advancers += 1
+            elif snap.close < snap.prev_close:
+                decliners += 1
+            else:
+                unchanged += 1
+        if snap.sma50 is not None and snap.sma50 > 0:
+            sma50_total += 1
+            if snap.close > snap.sma50:
+                sma50_above += 1
+        if snap.sma200 is not None and snap.sma200 > 0:
+            sma200_total += 1
+            if snap.close > snap.sma200:
+                sma200_above += 1
+        if snap.high_52w is not None and snap.high_52w > 0 and snap.close >= 0.95 * snap.high_52w:
+            near_52w_high += 1
+        if snap.low_52w is not None and snap.low_52w > 0 and snap.close <= 1.05 * snap.low_52w:
+            near_52w_low += 1
+
+    pct50 = round(sma50_above / sma50_total * 100.0, 1) if sma50_total else None
+    pct200 = round(sma200_above / sma200_total * 100.0, 1) if sma200_total else None
+    ad_ratio = round(advancers / decliners, 2) if decliners > 0 else (float(advancers) if advancers > 0 else None)
+    net_hl = near_52w_high - near_52w_low
+
+    if pct50 is None:
+        regime = "UNKNOWN"
+    elif pct50 >= 60.0 and (pct200 is None or pct200 >= 55.0):
+        regime = "HEALTHY"
+    elif pct50 < 35.0:
+        regime = "WEAK"
+    elif pct50 < 48.0 and (pct200 is not None and pct200 >= 50.0):
+        regime = "NARROW_FRAGILE"
+    else:
+        regime = "MIXED"
+
+    return {
+        "stocks_evaluated": evaluated,
+        "pct_above_sma50": pct50,
+        "pct_above_sma200": pct200,
+        "advancers": advancers,
+        "decliners": decliners,
+        "unchanged": unchanged,
+        "ad_ratio": ad_ratio,
+        "near_52w_high_count": near_52w_high,
+        "near_52w_low_count": near_52w_low,
+        "net_52w_highs_minus_lows": net_hl,
+        "breadth_regime": regime,
+    }
+
+
 def enrich_snapshot_metadata(
     snap: MarketSnapshot,
     yf_session: Any = None,
+    research_cache: Any = None,
+    as_of: dt.date | None = None,
 ) -> MarketSnapshot:
-    """Pass-2 targeted metadata enrichment (market_cap, float_shares, EV, earnings) via yf.Ticker."""
+    """Pass-2 targeted metadata enrichment (market_cap, float_shares, EV, earnings) via cache then yf.Ticker."""
+    if research_cache is not None:
+        cached = research_cache.get_fresh_metadata(snap.ticker, max_age_days=14, today=as_of)
+        if cached is not None:
+            if cached.get("shares_outstanding") and snap.close and snap.close > 0:
+                snap.market_cap = round(float(cached["shares_outstanding"]) * float(snap.close), 2)
+            elif cached.get("market_cap") is not None:
+                snap.market_cap = cached["market_cap"]
+            if cached.get("float_shares") is not None:
+                snap.float_shares = cached["float_shares"]
+            if cached.get("enterprise_value") is not None:
+                snap.enterprise_value = cached["enterprise_value"]
+            if cached.get("exchange"):
+                snap.exchange = str(cached["exchange"]).upper()
+            if cached.get("quote_type"):
+                snap.quote_type = str(cached["quote_type"]).upper()
+            snap.sector = cached.get("sector") or snap.sector
+            snap.industry = cached.get("industry") or snap.industry
+            return snap
+
     import yfinance as yf
 
     session = yf_session if yf_session is not None else _build_yf_session()
@@ -350,6 +434,22 @@ def enrich_snapshot_metadata(
                 ed = ed.date()
             if isinstance(ed, dt.date):
                 snap.days_to_earnings = (ed - dt.date.today()).days
+        if research_cache is not None and (info.get("marketCap") is not None or info.get("sector")):
+            research_cache.upsert_metadata(
+                snap.ticker,
+                {
+                    "sector": info.get("sector"),
+                    "industry": info.get("industry"),
+                    "exchange": snap.exchange,
+                    "quote_type": snap.quote_type,
+                    "company_name": info.get("shortName") or info.get("longName"),
+                    "float_shares": info.get("floatShares"),
+                    "shares_outstanding": info.get("sharesOutstanding"),
+                    "market_cap": info.get("marketCap"),
+                    "enterprise_value": info.get("enterpriseValue"),
+                },
+                today=as_of,
+            )
     except Exception:
         pass
     return snap

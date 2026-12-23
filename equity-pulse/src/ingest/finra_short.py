@@ -200,8 +200,12 @@ def fetch_recent_finra_regsho(
     lookback_trading_days: int = 20,
     timeout: float = 15.0,
     report: dict[str, Any] | None = None,
+    cache_dir: Path | None = None,
 ) -> list[dict[str, FinraShortRecord]]:
     """Fetch up to `lookback_trading_days` of FINRA Reg SHO daily files (newest first).
+
+    When `cache_dir` is provided, each published daily file is saved once (published daily
+    short-sale files never change), reducing daily downloads from 20 files to 1 new file.
 
     Failures are counted, never swallowed (fork Part B bug 5): `report` (when given) gets `finra_days_loaded`,
     `finra_days_missing` (no file: a holiday or not yet published), `finra_days_failed` (network error, server
@@ -220,12 +224,31 @@ def fetch_recent_finra_regsho(
     while len(daily_maps) < lookback_trading_days and attempts < max_calendar_days:
         attempts += 1
         if cursor.weekday() < 5:
-            url = FINRA_REGSHO_URL.format(yyyymmdd=cursor.strftime("%Y%m%d"))
+            ymd = cursor.strftime("%Y%m%d")
+            saved = Path(cache_dir) / f"CNMSshvol{ymd}.txt" if cache_dir else None
+            if saved is not None and saved.exists():
+                try:
+                    parsed = parse_finra_regsho_text(saved.read_text(encoding="utf-8", errors="ignore"))
+                    if parsed:
+                        daily_maps.append(parsed)
+                        cursor -= dt.timedelta(days=1)
+                        continue
+                except OSError:
+                    pass
+            url = FINRA_REGSHO_URL.format(yyyymmdd=ymd)
             try:
                 resp = session.get(url, timeout=timeout)
                 if resp.status_code == 200 and "Date|Symbol|" in resp.text:
                     parsed = parse_finra_regsho_text(resp.text)
                     if parsed:
+                        if saved is not None:
+                            try:
+                                saved.parent.mkdir(parents=True, exist_ok=True)
+                                tmp = saved.with_suffix(".txt.tmp")
+                                tmp.write_text(resp.text, encoding="utf-8")
+                                tmp.replace(saved)
+                            except OSError:
+                                pass
                         daily_maps.append(parsed)
                     else:
                         failed += 1

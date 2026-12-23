@@ -34,8 +34,10 @@ from src.ingest.finra_short import (
 )
 from src.ingest.macro_earnings import (
     earnings_reaction,
+    enrich_earnings_with_history,
     fetch_eps_revision,
     fetch_finnhub_calendar_bulk,
+    fetch_finnhub_company_news,
     fetch_finnhub_earnings_signal,
     fetch_macro_context,
     merge_yahoo_earnings_date,
@@ -43,10 +45,12 @@ from src.ingest.macro_earnings import (
 from src.ingest.market_data import (
     MarketCacheStore,
     _build_yf_session,
+    compute_market_breadth,
     enrich_snapshot_metadata,
     fetch_batch_market_snapshots,
     fetch_bulk_ohlcv_snapshots,
 )
+from src.ingest.research_cache import ResearchCache
 from src.ingest.options_flow import OptionsFlowSummary, fetch_options_flow, options_unavailable_text
 from src.ingest.sec_edgar import SecEdgarClient, sign_events_by_reaction
 from src.ingest.universe import fetch_us_equity_universe, select_fundamental_prescreen, select_pass2_candidates
@@ -204,9 +208,13 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         return 1
     as_of = _parse_date(args.date)
     cfg = load_universe_config()
-    sec_client = SecEdgarClient()
-    sec_client.cik_cache_path = DATA_DIR / "sec_ticker_map.json"  # saved copy, used when the SEC list download fails
     cache = MarketCacheStore()
+    data_root = Path(cache.db_path).parent
+    research_cache = ResearchCache(data_root / "research_cache.db")
+    sec_client = SecEdgarClient()
+    sec_client.cik_cache_path = data_root / "sec_ticker_map.json"  # saved copy, used when the SEC list download fails
+    sec_client.frames_cache_dir = data_root / "sec_frames"
+    sec_client.research_cache = research_cache
 
     # Cache retention (fork Part B bug 6): run dates older than cache_keep_days are deleted before today's ingest.
     keep_days = int(_full_scan_setting("cache_keep_days", 45))
@@ -214,7 +222,12 @@ def cmd_ingest(args: argparse.Namespace) -> int:
 
     feeds: dict[str, Any] = {"cache_rows_pruned": pruned}
     finra_days = 5 if args.smoke else 20
-    finra_maps = fetch_recent_finra_regsho(as_of, lookback_trading_days=finra_days, report=feeds)
+    finra_maps = fetch_recent_finra_regsho(
+        as_of,
+        lookback_trading_days=finra_days,
+        report=feeds,
+        cache_dir=data_root / "finra_regsho",
+    )
     # SEC fails-to-deliver (fork Part B bug 2): feeds ftd_spike, which the bucket 2 squeeze long requires
     ftd_map = fetch_recent_sec_ftd(as_of, periods=1 if args.smoke else 2, report=feeds,
                                    cache_dir=DATA_DIR / "sec_ftd")
@@ -317,7 +330,10 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     # tickers whole instead of running the ingest stage into its timeout (run_daily.py INGEST_TIMEOUT, 35 min).
     budget_sec = float(getattr(args, "pass2_budget_sec", 0) or _full_scan_setting("pass2_time_budget_sec", PASS2_TIME_BUDGET_SEC))
     pass2_started = time.monotonic()
-    calendar = fetch_finnhub_calendar_bulk(as_of)
+    try:
+        calendar = fetch_finnhub_calendar_bulk(as_of, lookback_days=7)
+    except TypeError:
+        calendar = fetch_finnhub_calendar_bulk(as_of)
     full_mode = not (args.tickers or args.smoke)
     consecutive_info_misses = 0
     yahoo_ok = True
@@ -355,7 +371,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
                   file=sys.stderr)
             break
         if full_mode and yahoo_ok:
-            enrich_snapshot_metadata(snap, yf_session=yf_session)
+            enrich_snapshot_metadata(snap, yf_session=yf_session, research_cache=research_cache, as_of=as_of)
             if snap.market_cap is None:
                 consecutive_info_misses += 1
                 # Yahoo .info is rate-limited: stop calling it; SEC XBRL backfills market cap and EV, Finnhub dates
@@ -400,6 +416,14 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         ats_summary = summarize_ats_footprint(ats_map.get(sym), avg_daily_vol_20d=est_adv)
         earnings_sig = merge_yahoo_earnings_date(
             fetch_finnhub_earnings_signal(sym, as_of, calendar=calendar), snap.days_to_earnings, as_of)
+        earnings_sig = enrich_earnings_with_history(
+            sym,
+            earnings_sig,
+            as_of,
+            research_cache=research_cache,
+            yf_session=yf_session,
+            yahoo_ok=bool(yahoo_ok and yf_session is not None),
+        )
         if yahoo_ok:
             earnings_sig.update(fetch_eps_revision(sym, session=yf_session))
         else:
@@ -416,6 +440,10 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         )
         if options_sig.get("has_options"):
             options_loaded += 1
+            atm_iv = options_sig.get("atm_iv")
+            if atm_iv is not None and float(atm_iv) > 0:
+                research_cache.record_iv(sym, as_of, float(atm_iv), source=str(options_sig.get("source") or "unknown"))
+                options_sig["iv_history"] = research_cache.compute_iv_rank(sym, float(atm_iv), as_of)
 
         record = {
             "ticker": sym,
@@ -467,6 +495,10 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             )
             if opt_sig.get("has_options"):
                 options_loaded += 1
+                atm_iv = opt_sig.get("atm_iv")
+                if atm_iv is not None and float(atm_iv) > 0:
+                    research_cache.record_iv(sym, as_of, float(atm_iv), source=str(opt_sig.get("source") or "unknown"))
+                    opt_sig["iv_history"] = research_cache.compute_iv_rank(sym, float(atm_iv), as_of)
             etf_rec = {
                 "ticker": sym,
                 "run_date": as_of.isoformat(),
@@ -486,10 +518,14 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     post_started = time.monotonic()
     iwm_snap = snapshots.get("IWM")
     spy_snap = snapshots.get("SPY")
+    breadth_pool = {k: v for k, v in snapshots.items() if k not in {"SPY", "IWM"} and getattr(v, "quote_type", "EQUITY") != "ETF"}
+    market_breadth = compute_market_breadth(breadth_pool) if breadth_pool else None
     macro = fetch_macro_context(
         as_of=as_of,
         iwm_close=iwm_snap.close if iwm_snap else None,
         iwm_sma50=iwm_snap.sma50 if iwm_snap else None,
+        research_cache=research_cache,
+        market_breadth=market_breadth,
     )
     macro_dict = macro.to_dict()
     if spy_snap and spy_snap.recent_ohlc and len(spy_snap.recent_ohlc) >= 5:
@@ -1137,15 +1173,22 @@ def cmd_enrich(args: argparse.Namespace) -> int:
         print(json.dumps({"enriched": False, "reason": "already enriched"}))
         return 0
     deadline = time.monotonic() + float(args.budget_sec) if args.budget_sec else None
+    research_cache = ResearchCache(path.parent / "research_cache.db")
     lp_fetcher = None
     if not skip_lp:
         sec_client = SecEdgarClient()
-        sec_client.cik_cache_path = DATA_DIR / "sec_ticker_map.json"
-        lp_fetcher = lambda sym, cik=None: fetch_lazy_prices_for_ticker(sec_client, sym, cik=cik)
+        sec_client.cik_cache_path = path.parent / "sec_ticker_map.json"
+        sec_client.frames_cache_dir = path.parent / "sec_frames"
+        sec_client.research_cache = research_cache
+        lp_fetcher = lambda sym, cik=None: fetch_lazy_prices_for_ticker(
+            sec_client, sym, cik=cik, research_cache=research_cache
+        )
+    news_fetcher = lambda sym, end: fetch_finnhub_company_news(sym, end)
     enrich_candidates(
         path,
         give_up=(lambda: time.monotonic() > deadline) if deadline else None,
         lazy_prices_fetcher=lp_fetcher,
+        news_fetcher=news_fetcher,
     )
     print(json.dumps({"enriched": True, "candidates": str(path), "lazy_prices": not skip_lp}))
     return 0

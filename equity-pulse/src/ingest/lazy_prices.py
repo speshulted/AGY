@@ -212,6 +212,7 @@ def find_comparable_filings(cik: int, submissions: dict[str, Any]) -> tuple[dict
                 "form": f,
                 "filing_date": fdate.isoformat(),
                 "date_obj": fdate,
+                "accession": acc,
                 "url": f"https://www.sec.gov/Archives/edgar/data/{cik}/{acc_nodash}/{pdoc}",
             }
         )
@@ -228,7 +229,12 @@ def find_comparable_filings(cik: int, submissions: dict[str, Any]) -> tuple[dict
     return None
 
 
-def fetch_lazy_prices_for_ticker(sec_client: Any, ticker: str, cik: int | None = None) -> dict[str, Any]:
+def fetch_lazy_prices_for_ticker(
+    sec_client: Any,
+    ticker: str,
+    cik: int | None = None,
+    research_cache: Any = None,
+) -> dict[str, Any]:
     """Fetch the newest 10-Q/10-K and prior-year comparable filing from SEC EDGAR and score text shift."""
     try:
         resolved_cik = cik
@@ -241,13 +247,29 @@ def fetch_lazy_prices_for_ticker(sec_client: Any, ticker: str, cik: int | None =
         if pair is None:
             return {"available": False, "reason": "no prior-year comparable 10-Q/10-K found"}
         cur_meta, pri_meta = pair
+        if research_cache is not None:
+            cached = research_cache.get_lazy_prices(
+                int(resolved_cik),
+                str(cur_meta.get("accession") or ""),
+                str(pri_meta.get("accession") or ""),
+            )
+            if cached is not None:
+                return cached
         cur_resp = sec_client._get(cur_meta["url"])
         pri_resp = sec_client._get(pri_meta["url"])
-        return compute_lazy_prices_score(
+        result = compute_lazy_prices_score(
             cur_resp.text[:350_000],
             pri_resp.text[:350_000],
             current_meta=cur_meta,
             prior_meta=pri_meta,
         )
+        if research_cache is not None and result.get("available"):
+            research_cache.put_lazy_prices(
+                int(resolved_cik),
+                str(cur_meta.get("accession") or ""),
+                str(pri_meta.get("accession") or ""),
+                result,
+            )
+        return result
     except Exception as exc:
         return {"available": False, "reason": f"Lazy Prices fetch unavailable ({type(exc).__name__})"}

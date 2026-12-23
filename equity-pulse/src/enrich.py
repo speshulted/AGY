@@ -232,15 +232,17 @@ def enrich_candidates(
     fetcher: Fetcher | None = None,
     give_up: Callable[[], bool] | None = None,
     lazy_prices_fetcher: Callable[[str, int | None], dict[str, Any]] | None = None,
+    news_fetcher: Callable[[str, date], list[dict[str, Any]]] | None = None,
 ) -> None:
-    """Add names, sector, relative returns, and optional Lazy Prices 10-Q/10-K diff scores. `give_up()` is asked
-    before each candidate; once it is true the rest are left without the fields and what was done is still saved."""
+    """Add names, sector, relative returns, optional Lazy Prices 10-Q/10-K diff scores, and recent company news.
+    `give_up()` is asked before each candidate; once it is true the rest are left without the fields and what was done is still saved."""
     path = Path(path)
     payload = json.loads(path.read_text(encoding="utf-8"))
     cands = [
         c for c in _all_candidates(payload)
         if any(k not in c for k in FIELDS)
         or (lazy_prices_fetcher is not None and not c.get("lazy_prices") and int(c.get("bucket", 1)) != 4)
+        or (news_fetcher is not None and "recent_news" not in c and int(c.get("bucket", 1)) != 4)
     ]
     if not cands:
         return
@@ -322,6 +324,11 @@ def enrich_candidates(
                     msg = f"Lazy Prices filing shift: {lp.get('summary')}"
                     if msg not in (c.get("reasons") or []):
                         c.setdefault("reasons", []).append(msg)
+        if news_fetcher is not None and "recent_news" not in c and int(c.get("bucket", 1)) != 4 and end is not None:
+            try:
+                c["recent_news"] = news_fetcher(t, end) or []
+            except Exception:
+                c["recent_news"] = []
 
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
     try:
