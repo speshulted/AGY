@@ -980,7 +980,7 @@ class SecEdgarClient:
             from src.ingest.catalyst_intel import extract_and_cache_activist_stakes
 
             activist_stakes = extract_and_cache_activist_stakes(
-                cik, ticker, sub, ref_date, self.catalyst_store
+                cik, ticker, sub, as_of, self.catalyst_store
             )
 
         has_shelf = bool(dilution_forms_found)

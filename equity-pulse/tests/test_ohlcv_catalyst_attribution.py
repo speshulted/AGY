@@ -322,6 +322,16 @@ def test_activist_13d_13g_extraction_and_cache(tmp_path: Path) -> None:
     assert summary["passive_13g_count_180d"] == 1
     assert summary["latest_activist_13d_date"] == "2026-11-20"
 
+    # End-to-end regression test through SecEdgarClient.fetch_ticker_sec_profile with catalyst_store
+    from src.ingest.sec_edgar import SecEdgarClient
+
+    sec = SecEdgarClient(user_agent="Test test@example.org", catalyst_store=store)
+    sec._cik_map = {"ACME": 9999}
+    sec.fetch_submissions = lambda _cik: submissions  # type: ignore[method-assign]
+    sec.fetch_companyfacts = lambda _cik: {}  # type: ignore[method-assign]
+    prof = sec.fetch_ticker_sec_profile("ACME", dt.date(2026, 12, 22))
+    assert prof["activist_stakes"]["has_fresh_activist_13d"] is True
+
 
 def test_factor_attribution_buckets_regimes_and_tags(tmp_path: Path) -> None:
     db = tmp_path / "signal_ledger.db"
