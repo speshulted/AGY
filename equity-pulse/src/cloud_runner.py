@@ -29,6 +29,7 @@ from typing import Any, Callable
 import requests
 
 from src.config import DATA_DIR, REPORTS_DIR, load_env
+from src.ingest.news_grounding import fetch_ticker_news_headlines
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash"
 DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-20250514"
@@ -219,6 +220,77 @@ def compact_critic_payload(payload: dict[str, Any], keep_ids: set[int]) -> dict[
 def dump_compact_json(obj: Any) -> str:
     """Serialize JSON compactly without indentation whitespace to minimize LLM prompt tokens."""
     return json.dumps(obj, separators=(",", ":"), default=str)
+
+
+def _split_marker_sections(text: str, markers: tuple[str, ...]) -> dict[str, str]:
+    """Extract named `=== MARKER ===` sections from a batched LLM response."""
+    if not text:
+        return {}
+    pat = re.compile(
+        r"^[ \t]*===\s*(" + "|".join(re.escape(m) for m in markers) + r")\s*===[ \t]*$",
+        re.MULTILINE | re.IGNORECASE,
+    )
+    matches = list(pat.finditer(text))
+    if not matches:
+        return {}
+    out: dict[str, str] = {}
+    for i, m in enumerate(matches):
+        name = m.group(1).upper()
+        start = m.end()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        body = text[start:end].strip()
+        if body:
+            out[name] = body
+    return out
+
+
+def _split_ticker_sections(text: str, tickers: list[str]) -> dict[str, str]:
+    """Split a batched per-ticker LLM response back into `{TICKER: section_text}`."""
+    cleaned = _strip_code_fence(text or "")
+    if not cleaned:
+        return {}
+    wanted = [str(t).strip().upper() for t in tickers if str(t).strip()]
+    wanted_set = set(wanted)
+    if len(wanted) == 1:
+        # Strip optional leading `=== TICKER: SYM ===` wrapper for single-item batches
+        only = re.sub(r"^\s*===\s*TICKER:\s*[A-Z0-9.\-]+\s*===\s*\n?", "", cleaned, count=1, flags=re.IGNORECASE).strip()
+        return {wanted[0]: only} if only else {}
+
+    # Strategy 1: explicit `=== TICKER: SYM ===` delimiters
+    delim_re = re.compile(r"^[ \t]*===\s*TICKER:\s*([A-Z0-9.\-]+)\s*===[ \t]*$", re.MULTILINE | re.IGNORECASE)
+    matches = [m for m in delim_re.finditer(cleaned) if m.group(1).upper() in wanted_set]
+    if matches:
+        out: dict[str, str] = {}
+        for i, m in enumerate(matches):
+            sym = m.group(1).upper()
+            start = m.end()
+            end = matches[i + 1].start() if i + 1 < len(matches) else len(cleaned)
+            body = cleaned[start:end].strip()
+            if body:
+                out[sym] = body
+        return out
+
+    # Strategy 2: fallback on first Evidence / Debate / DROPPED header per ticker
+    alt_re = re.compile(
+        r"^(?:####\s*(?:Evidence|Adversarial Debate)\s*[—\-–:]+\s*|DROPPED:\s*)([A-Z0-9.\-]+)\b",
+        re.MULTILINE | re.IGNORECASE,
+    )
+    seen_order: list[tuple[str, int]] = []
+    seen_syms: set[str] = set()
+    for m in alt_re.finditer(cleaned):
+        sym = m.group(1).upper()
+        if sym in wanted_set and sym not in seen_syms:
+            seen_syms.add(sym)
+            seen_order.append((sym, m.start()))
+    if seen_order:
+        out = {}
+        for i, (sym, start) in enumerate(seen_order):
+            end = seen_order[i + 1][1] if i + 1 < len(seen_order) else len(cleaned)
+            body = cleaned[start:end].strip()
+            if body:
+                out[sym] = body
+        return out
+    return {}
 
 
 def _repo_root() -> Path:
@@ -797,10 +869,12 @@ def run_cloud_daily(
     dry_run_notify: bool = False,
     max_writeups: int = 18,
     max_workers: int = 4,
+    batch_mode: bool | None = None,
     data_dir: Path | None = None,
     reports_dir: Path | None = None,
     llm_client: Any | None = None,
     cli_runner: Callable[..., tuple[int, str, str]] | None = None,
+    news_fetcher: Callable[..., dict[str, list[dict[str, str]]]] | None = None,
 ) -> dict[str, Any]:
     """Execute the full Equity Pulse daily pipeline headlessly for cloud CI (GitHub Actions)."""
     load_env()
@@ -933,10 +1007,45 @@ def run_cloud_daily(
     ordered = sorted(cands, key=lambda c: -float(c.get("score") or 0.0))
     written, over = ordered[:max_writeups], ordered[max_writeups:]
     port_args = ["--portfolio", portfolio_json] if has_portfolio else []
-    search_grounding = os.environ.get("EP_CLOUD_ENABLE_SEARCH", "1").strip().lower() not in ("0", "false", "no", "off")
+    use_batch = (
+        bool(batch_mode)
+        if batch_mode is not None
+        else os.environ.get("EP_CLOUD_BATCH_MODE", "1").strip().lower() not in ("0", "false", "no", "off")
+    )
+    # Default search grounding to OFF because free Stage 1 Finnhub/Yahoo RSS news is attached below;
+    # opt in to paid Gemini google_search via EP_CLOUD_ENABLE_SEARCH=1.
+    search_grounding = os.environ.get("EP_CLOUD_ENABLE_SEARCH", "0").strip().lower() in ("1", "true", "yes", "on")
 
     _, op_out, _ = runner(["open-picks", "--date", date_str, "--limit", 30], check=False)
     open_picks = (_json_tail(op_out) or {}).get("open_picks") or []
+
+    # Free deterministic Stage 1 news grounding (Finnhub free tier + Yahoo RSS fallback) for candidates & open picks.
+    # Skipped in hermetic unit tests unless `news_fetcher` is explicitly supplied.
+    news_by_ticker: dict[str, list[dict[str, str]]] = {}
+    news_tickers = [str(c.get("ticker") or "") for c in written] + [str(p.get("ticker") or "") for p in open_picks]
+    if llm is not None and news_tickers and (news_fetcher is not None or cli_runner is None):
+        fetcher = news_fetcher or fetch_ticker_news_headlines
+        try:
+            news_by_ticker = fetcher(news_tickers, date_str) or {}
+        except Exception:
+            news_by_ticker = {}
+
+    def _cand_for_llm(c: dict[str, Any]) -> dict[str, Any]:
+        trimmed = compact_candidate_for_llm(c)
+        sym = str(c.get("ticker") or "").upper()
+        if sym in news_by_ticker:
+            trimmed["recent_news"] = news_by_ticker[sym]
+        return trimmed
+
+    def _open_picks_for_llm() -> list[dict[str, Any]]:
+        enriched: list[dict[str, Any]] = []
+        for p in open_picks:
+            item = dict(p)
+            sym = str(p.get("ticker") or "").upper()
+            if sym in news_by_ticker:
+                item["recent_news"] = news_by_ticker[sym]
+            enriched.append(item)
+        return enriched
 
     specs_dir = repo / ".agents" / "agents"
     rules_text = (repo / ".agents" / "AGENTS.md").read_text(encoding="utf-8")
@@ -965,35 +1074,15 @@ def run_cloud_daily(
             )
         return llm.generate(sys_p, usr_p, max_tokens=max_tokens)
 
-    # Open Picks News Check pass (matches workflows/daily_scan.py)
+    # Call 1 (Batched): Portfolio Action Plan + Open Picks Check (combined in 1 call when both exist in batch_mode)
     open_check_text: str | None = None
     open_file = work_dir / "open_picks_check.md"
-    if open_picks and llm is not None:
-        try:
-            op_txt = _call_llm(
-                _spec("open-picks-checker.md") + "\n\n" + rules_text,
-                "Check these open picks for material breaking news and return only the Markdown bullets.\n\n"
-                "# open picks JSON\n```json\n" + dump_compact_json({"run_date": date_str, "open_picks": open_picks}) + "\n```",
-                max_tokens=1500,
-                role="open_picks",
-                enable_search=search_grounding,
-            )
-            llm_calls += 1
-            if op_txt and op_txt.strip():
-                open_check_text = _strip_code_fence(op_txt)
-                open_file.write_text(open_check_text + "\n", encoding="utf-8")
-                ids = ",".join(str(p["id"]) for p in open_picks if p.get("id") is not None)
-                if ids:
-                    runner(["mark-picks-checked", "--ids", ids, "--date", date_str], check=False)
-        except Exception as exc:
-            llm_errors.append(f"open_picks: {exc}")
-
-    # Portfolio Analyst pass (AI if key configured, else deterministic fallback)
     port_text = portfolio_fallback_md.read_text(encoding="utf-8").strip() if portfolio_fallback_md.exists() else None
+    port_brief_in: dict[str, Any] | None = None
     if has_portfolio and llm is not None:
         try:
             port_data = json.loads(portfolio_json.read_text(encoding="utf-8"))
-            brief_in = compact_portfolio_for_llm({
+            port_brief_in = compact_portfolio_for_llm({
                 "run_date": date_str,
                 "macro": payload.get("macro"),
                 "portfolio": {
@@ -1003,18 +1092,79 @@ def run_cloud_daily(
                     if k in port_data
                 },
             })
-            ai_port = _call_llm(
-                _spec("portfolio-analyst.md") + "\n\n" + rules_text,
-                "Return the Markdown body for `## Portfolio Action Plan` (no `#`, `##`, or `###` headings).\n\n```json\n"
-                + dump_compact_json(brief_in) + "\n```",
-                max_tokens=3000,
-                role="portfolio",
+        except Exception as exc:
+            llm_errors.append(f"portfolio_load: {exc}")
+
+    if llm is not None and use_batch and port_brief_in is not None and open_picks:
+        try:
+            combo_sys = (
+                _spec("portfolio-analyst.md")
+                + "\n\n---\n\n"
+                + _spec("open-picks-checker.md")
+                + "\n\n---\n\n"
+                + rules_text
+            )
+            combo_usr = (
+                "Produce BOTH sections below in a single response using the EXACT marker lines:\n"
+                "=== PORTFOLIO_ACTION_PLAN ===\n"
+                "(Markdown body for `## Portfolio Action Plan`, no `#`, `##`, or `###` headings)\n\n"
+                "=== OPEN_PICKS_CHECK ===\n"
+                "(Markdown bullets checking each open pick for material breaking news using `recent_news`)\n\n"
+                "# portfolio JSON\n```json\n" + dump_compact_json(port_brief_in) + "\n```\n\n"
+                "# open picks JSON\n```json\n"
+                + dump_compact_json({"run_date": date_str, "open_picks": _open_picks_for_llm()}) + "\n```"
+            )
+            combo_out = _call_llm(
+                combo_sys, combo_usr, max_tokens=3600, role="portfolio_and_open_picks", enable_search=search_grounding
             )
             llm_calls += 1
-            if ai_port and ai_port.strip():
-                port_text = _strip_code_fence(ai_port)
+            secs = _split_marker_sections(_strip_code_fence(combo_out), ("PORTFOLIO_ACTION_PLAN", "OPEN_PICKS_CHECK"))
+            if secs.get("PORTFOLIO_ACTION_PLAN"):
+                port_text = secs["PORTFOLIO_ACTION_PLAN"]
+            if secs.get("OPEN_PICKS_CHECK"):
+                open_check_text = secs["OPEN_PICKS_CHECK"]
+                open_file.write_text(open_check_text + "\n", encoding="utf-8")
+                ids = ",".join(str(p["id"]) for p in open_picks if p.get("id") is not None)
+                if ids:
+                    runner(["mark-picks-checked", "--ids", ids, "--date", date_str], check=False)
         except Exception as exc:
-            llm_errors.append(f"portfolio: {exc}")
+            llm_errors.append(f"portfolio_and_open_picks: {exc}")
+    else:
+        if open_picks and llm is not None:
+            try:
+                op_txt = _call_llm(
+                    _spec("open-picks-checker.md") + "\n\n" + rules_text,
+                    "Check these open picks for material breaking news (use `recent_news` when provided) and return "
+                    "only the Markdown bullets.\n\n# open picks JSON\n```json\n"
+                    + dump_compact_json({"run_date": date_str, "open_picks": _open_picks_for_llm()}) + "\n```",
+                    max_tokens=1500,
+                    role="open_picks",
+                    enable_search=search_grounding,
+                )
+                llm_calls += 1
+                if op_txt and op_txt.strip():
+                    open_check_text = _strip_code_fence(op_txt)
+                    open_file.write_text(open_check_text + "\n", encoding="utf-8")
+                    ids = ",".join(str(p["id"]) for p in open_picks if p.get("id") is not None)
+                    if ids:
+                        runner(["mark-picks-checked", "--ids", ids, "--date", date_str], check=False)
+            except Exception as exc:
+                llm_errors.append(f"open_picks: {exc}")
+
+        if port_brief_in is not None and llm is not None:
+            try:
+                ai_port = _call_llm(
+                    _spec("portfolio-analyst.md") + "\n\n" + rules_text,
+                    "Return the Markdown body for `## Portfolio Action Plan` (no `#`, `##`, or `###` headings).\n\n```json\n"
+                    + dump_compact_json(port_brief_in) + "\n```",
+                    max_tokens=3000,
+                    role="portfolio",
+                )
+                llm_calls += 1
+                if ai_port and ai_port.strip():
+                    port_text = _strip_code_fence(ai_port)
+            except Exception as exc:
+                llm_errors.append(f"portfolio: {exc}")
 
     if not written:
         report_path.write_text(
@@ -1059,83 +1209,184 @@ def run_cloud_daily(
         v_res = _json_tail(v_out) or {"ok": False, "cards_checked": 0}
         cards = int(v_res.get("cards_checked") or 0)
     else:
-        # ---- Stage 2: Parallel AI Analyst Passes ----
-        def _run_analyst(c: dict[str, Any]) -> tuple[dict[str, Any], bool, str]:
-            b = int(c["bucket"])
-            spec_name = "etf-macro-analyst.md" if b == 4 else ("forensic-fundamental-analyst.md" if b == 3 else "catalyst-swing-analyst.md")
-            hz = c.get("horizon") or HORIZON[b]
-            one = {
-                "run_date": payload.get("run_date"),
-                "macro": payload.get("macro"),
-                "buckets": {f"bucket_{b}": [compact_candidate_for_llm(c)]},
-            }
-            user_p = (
-                f"Research ONE candidate: {c['ticker']} ({c['direction']}, Bucket {b}, {hz}).\n"
-                "Return your `#### Evidence — TICKER` section followed by the card (or `DROPPED: TICKER — reason`).\n\n"
-                "# candidates JSON\n```json\n" + dump_compact_json(one) + "\n```"
-            )
-            try:
-                txt = _call_llm(
-                    _spec(spec_name) + "\n\n" + rules_text,
-                    user_p,
-                    max_tokens=2000,
-                    role="analyst",
-                    ticker=str(c["ticker"]),
-                    enable_search=search_grounding,
+        # ---- Stage 2: AI Analyst Passes (batched by spec group to stay within free-tier RPD, or 1-per-ticker) ----
+        if use_batch:
+            good = []
+            failed = []
+            b12 = [c for c in written if int(c["bucket"]) in (1, 2)]
+            b34 = [c for c in written if int(c["bucket"]) in (3, 4)]
+
+            def _run_analyst_batch(batch_cands: list[dict[str, Any]], group_label: str) -> None:
+                nonlocal llm_calls
+                if not batch_cands:
+                    return
+                buckets_present = sorted({int(c["bucket"]) for c in batch_cands})
+                if group_label == "b12":
+                    sys_prompt = _spec("catalyst-swing-analyst.md") + "\n\n" + rules_text
+                elif buckets_present == [3]:
+                    sys_prompt = _spec("forensic-fundamental-analyst.md") + "\n\n" + rules_text
+                elif buckets_present == [4]:
+                    sys_prompt = _spec("etf-macro-analyst.md") + "\n\n" + rules_text
+                else:
+                    sys_prompt = (
+                        _spec("forensic-fundamental-analyst.md")
+                        + "\n\n---\n\n"
+                        + _spec("etf-macro-analyst.md")
+                        + "\n\n---\n\n"
+                        + rules_text
+                    )
+                grouped_buckets: dict[str, list[dict[str, Any]]] = {}
+                for c in batch_cands:
+                    grouped_buckets.setdefault(f"bucket_{int(c['bucket'])}", []).append(_cand_for_llm(c))
+                batch_payload = {
+                    "run_date": payload.get("run_date"),
+                    "macro": payload.get("macro"),
+                    "buckets": grouped_buckets,
+                }
+                ticker_list = ", ".join(f"{c['ticker']} ({c['direction']} B{c['bucket']})" for c in batch_cands)
+                user_p = (
+                    f"Research EVERY candidate in this batch ({len(batch_cands)} total): {ticker_list}.\n"
+                    "Use `recent_news` when provided for live catalyst context. Do NOT write Ref Price, Entry Zone, "
+                    "or How to Lay This Trade lines (Python inserts them).\n"
+                    "Output each candidate strictly separated by an exact header line:\n"
+                    "=== TICKER: <SYMBOL> ===\n"
+                    "followed by `#### Evidence — <SYMBOL>` and either the draft card (`### [LONG/SHORT] <SYMBOL> ...`) "
+                    "or `DROPPED: <SYMBOL> — reason`.\n\n"
+                    "# candidates JSON\n```json\n" + dump_compact_json(batch_payload) + "\n```"
                 )
-                return c, bool(txt and txt.strip()), _strip_code_fence(txt)
-            except Exception as exc:
-                llm_errors.append(f"analyst({c['ticker']}): {exc}")
-                return c, False, ""
+                try:
+                    raw_out = _call_llm(
+                        sys_prompt,
+                        user_p,
+                        max_tokens=min(7500, 1400 * len(batch_cands) + 600),
+                        role=f"analyst_batch_{group_label}",
+                        enable_search=search_grounding,
+                    )
+                    llm_calls += 1
+                    parsed = _split_ticker_sections(raw_out, [str(c["ticker"]) for c in batch_cands])
+                    for c in batch_cands:
+                        sym = str(c["ticker"]).upper()
+                        txt = parsed.get(sym, "").strip()
+                        if txt:
+                            good.append((c, txt))
+                        else:
+                            failed.append(c)
+                except Exception as exc:
+                    llm_errors.append(f"analyst_batch({group_label}): {exc}")
+                    failed.extend(batch_cands)
 
-        # Group Stage 2 passes by agent spec so consecutive calls reuse the same system prompt prefix for caching.
-        def _spec_group(c: dict[str, Any]) -> int:
-            b = int(c["bucket"])
-            return 2 if b == 4 else (1 if b == 3 else 0)
+            _run_analyst_batch(b12, "b12")
+            _run_analyst_batch(b34, "b34")
+        else:
+            def _run_analyst(c: dict[str, Any]) -> tuple[dict[str, Any], bool, str]:
+                b = int(c["bucket"])
+                spec_name = "etf-macro-analyst.md" if b == 4 else ("forensic-fundamental-analyst.md" if b == 3 else "catalyst-swing-analyst.md")
+                hz = c.get("horizon") or HORIZON[b]
+                one = {
+                    "run_date": payload.get("run_date"),
+                    "macro": payload.get("macro"),
+                    "buckets": {f"bucket_{b}": [_cand_for_llm(c)]},
+                }
+                user_p = (
+                    f"Research ONE candidate: {c['ticker']} ({c['direction']}, Bucket {b}, {hz}).\n"
+                    "Return your `#### Evidence — TICKER` section followed by the card (or `DROPPED: TICKER — reason`).\n\n"
+                    "# candidates JSON\n```json\n" + dump_compact_json(one) + "\n```"
+                )
+                try:
+                    txt = _call_llm(
+                        _spec(spec_name) + "\n\n" + rules_text,
+                        user_p,
+                        max_tokens=2000,
+                        role="analyst",
+                        ticker=str(c["ticker"]),
+                        enable_search=search_grounding,
+                    )
+                    return c, bool(txt and txt.strip()), _strip_code_fence(txt)
+                except Exception as exc:
+                    llm_errors.append(f"analyst({c['ticker']}): {exc}")
+                    return c, False, ""
 
-        analyst_batch = sorted(written, key=lambda c: (_spec_group(c), -float(c.get("score") or 0.0)))
-        effective_workers = min(max(1, int(max_workers)), 2) if provider == "gemini" else max(1, int(max_workers))
-        with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as ex:
-            outs = list(ex.map(_run_analyst, analyst_batch))
-        llm_calls += len(written)
-        good = [(c, t) for c, ok, t in outs if ok]
-        failed = [c for c, ok, _ in outs if not ok]
+            # Group Stage 2 passes by agent spec so consecutive calls reuse the same system prompt prefix for caching.
+            def _spec_group(c: dict[str, Any]) -> int:
+                b = int(c["bucket"])
+                return 2 if b == 4 else (1 if b == 3 else 0)
+
+            analyst_batch = sorted(written, key=lambda c: (_spec_group(c), -float(c.get("score") or 0.0)))
+            effective_workers = min(max(1, int(max_workers)), 2) if provider == "gemini" else max(1, int(max_workers))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as ex:
+                outs = list(ex.map(_run_analyst, analyst_batch))
+            llm_calls += len(written)
+            good = [(c, t) for c, ok, t in outs if ok]
+            failed = [c for c, ok, _ in outs if not ok]
 
         # ---- Stage 2.5: Structured Bull/Bear Debate ----
         debate_targets = [(c, t) for c, t in good if "### [" in t]
         debate_spec = _spec("devil-advocate-debater.md") + "\n\n" + rules_text
-
-        def _run_debater(pair: tuple[dict[str, Any], str]) -> tuple[int, str]:
-            c, atext = pair
-            side_role = "Bear Prosecutor" if str(c.get("direction", "")).upper() == "LONG" else "Bull Defender"
-            b = int(c["bucket"])
-            one = {
-                "run_date": payload.get("run_date"),
-                "macro": payload.get("macro"),
-                "buckets": {f"bucket_{b}": [compact_candidate_for_llm(c)]},
-            }
-            up = (
-                f"Act as the {side_role} against the analyst draft for {c['ticker']} ({c['direction']}, Bucket {b}).\n\n"
-                "# Analyst Draft\n" + atext + "\n\n# Candidate JSON\n```json\n" + dump_compact_json(one) + "\n```"
-            )
-            try:
-                return id(c), _strip_code_fence(
-                    _call_llm(
-                        debate_spec, up, max_tokens=900, role="debater", ticker=str(c["ticker"]),
-                        enable_search=search_grounding,
-                    )
-                )
-            except Exception as exc:
-                llm_errors.append(f"debater({c['ticker']}): {exc}")
-                return id(c), ""
-
         debate_by_id: dict[int, str] = {}
         if debate_targets:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as ex:
-                for cid, dtxt in ex.map(_run_debater, debate_targets):
-                    if dtxt:
-                        debate_by_id[cid] = dtxt
-            llm_calls += len(debate_targets)
+            if use_batch:
+                chunks: list[str] = []
+                for c, atext in debate_targets:
+                    side_role = "Bear Prosecutor" if str(c.get("direction", "")).upper() == "LONG" else "Bull Defender"
+                    chunks.append(
+                        f"## {c['ticker']} ({c['direction']}, Bucket {c['bucket']}) — Role: {side_role}\n"
+                        f"{atext}\n"
+                        f"```json\n{dump_compact_json(_cand_for_llm(c))}\n```"
+                    )
+                batch_debate_prompt = (
+                    f"Run the adversarial debate for ALL {len(debate_targets)} surviving draft cards below.\n"
+                    "Separate each ticker cleanly with an exact header line:\n"
+                    "=== TICKER: <SYMBOL> ===\n"
+                    "followed by `#### Adversarial Debate — <SYMBOL> (Bear Prosecutor / Bull Defender)`.\n\n"
+                    + "\n\n".join(chunks)
+                )
+                try:
+                    raw_deb = _call_llm(
+                        debate_spec,
+                        batch_debate_prompt,
+                        max_tokens=min(6000, 800 * len(debate_targets) + 400),
+                        role="debater_batch",
+                        enable_search=search_grounding,
+                    )
+                    llm_calls += 1
+                    parsed_deb = _split_ticker_sections(raw_deb, [str(c["ticker"]) for c, _ in debate_targets])
+                    for c, _ in debate_targets:
+                        dtxt = parsed_deb.get(str(c["ticker"]).upper(), "").strip()
+                        if dtxt:
+                            debate_by_id[id(c)] = dtxt
+                except Exception as exc:
+                    llm_errors.append(f"debater_batch: {exc}")
+            else:
+                def _run_debater(pair: tuple[dict[str, Any], str]) -> tuple[int, str]:
+                    c, atext = pair
+                    side_role = "Bear Prosecutor" if str(c.get("direction", "")).upper() == "LONG" else "Bull Defender"
+                    b = int(c["bucket"])
+                    one = {
+                        "run_date": payload.get("run_date"),
+                        "macro": payload.get("macro"),
+                        "buckets": {f"bucket_{b}": [_cand_for_llm(c)]},
+                    }
+                    up = (
+                        f"Act as the {side_role} against the analyst draft for {c['ticker']} ({c['direction']}, Bucket {b}).\n\n"
+                        "# Analyst Draft\n" + atext + "\n\n# Candidate JSON\n```json\n" + dump_compact_json(one) + "\n```"
+                    )
+                    try:
+                        return id(c), _strip_code_fence(
+                            _call_llm(
+                                debate_spec, up, max_tokens=900, role="debater", ticker=str(c["ticker"]),
+                                enable_search=search_grounding,
+                            )
+                        )
+                    except Exception as exc:
+                        llm_errors.append(f"debater({c['ticker']}): {exc}")
+                        return id(c), ""
+
+                effective_workers = min(max(1, int(max_workers)), 2) if provider == "gemini" else max(1, int(max_workers))
+                with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as ex:
+                    for cid, dtxt in ex.map(_run_debater, debate_targets):
+                        if dtxt:
+                            debate_by_id[cid] = dtxt
+                llm_calls += len(debate_targets)
 
         # ---- Stage 3: Adversarial Risk Critic (surviving draft cards only) ----
         draft_good = [(c, t) for c, t in good if "### [" in t]
@@ -1279,6 +1530,8 @@ def run_cloud_daily(
         "llm_provider": provider,
         "llm_model": getattr(llm, "active_model", None) or model_id,
         "llm_calls": llm_calls,
+        "batch_mode": use_batch,
+        "news_grounded_tickers": len(news_by_ticker),
         "cost_usd": usage_summary["cost_usd"],
         "token_usage": usage_summary,
         "critic_skipped": critic_skipped,

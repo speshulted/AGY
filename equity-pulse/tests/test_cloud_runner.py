@@ -11,6 +11,8 @@ import yaml
 
 from src.cloud_runner import (
     CloudLlmClient,
+    _split_marker_sections,
+    _split_ticker_sections,
     compact_candidate_for_llm,
     compact_critic_payload,
     compact_portfolio_for_llm,
@@ -549,7 +551,7 @@ def test_run_cloud_daily_logs_tokens_cost_and_compact_prompts(tmp_path: Path, mo
     # Per-call telemetry written to llm_calls.jsonl and aggregated into runs.jsonl
     call_rows = [json.loads(l) for l in (data_dir / "llm_calls.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
     assert len(call_rows) == 3
-    assert {r["role"] for r in call_rows} == {"analyst", "debater", "critic"}
+    assert {r["role"] for r in call_rows} == {"analyst_batch_b12", "debater_batch", "critic"}
     assert all(r["total_cost_usd"] > 0 for r in call_rows)
 
     run_rows = [json.loads(l) for l in (data_dir / "runs.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
@@ -642,6 +644,7 @@ def test_run_cloud_daily_executes_open_picks_checker(tmp_path: Path, monkeypatch
 
     sess = _Sess()
     monkeypatch.setenv("GEMINI_API_KEY", "TEST_KEY")
+    monkeypatch.setenv("EP_CLOUD_ENABLE_SEARCH", "1")
     llm = CloudLlmClient("gemini", "TEST_KEY", "gemini-3.5-flash", session=sess, retry_sleep=lambda _s: None)
     res = run_cloud_daily(
         run_date="2026-12-22",
@@ -835,6 +838,209 @@ def test_run_cloud_daily_skips_stage3_critic_when_all_analysts_drop(tmp_path: Pa
     assert res["ok"] is True and res["outcome"] == "all_rejected"
     assert llm.n == 1 and res["llm_calls"] == 1  # Stage 3 Critic skipped completely
     assert any("dropped by analyst" in " ".join(a) for a in repair_args_seen)
+
+
+def test_free_stage1_news_grounding_finnhub_header_and_yahoo_rss_fallback() -> None:
+    from src.ingest.news_grounding import fetch_ticker_news_headlines
+
+    requests_seen: list[tuple[str, dict[str, Any]]] = []
+
+    class _Resp:
+        def __init__(self, status_code: int, *, json_body: Any = None, text_body: str = "") -> None:
+            self.status_code = status_code
+            self._json = json_body
+            self.text = text_body
+
+        def json(self) -> Any:
+            return self._json
+
+    class _NewsSess:
+        def get(self, url: str, **kw: Any) -> _Resp:
+            requests_seen.append((url, kw))
+            sym = (kw.get("params") or {}).get("symbol") or (kw.get("params") or {}).get("s")
+            if "finnhub.io" in url:
+                assert "token=" not in url and "token" not in (kw.get("params") or {})
+                assert kw["headers"]["X-Finnhub-Token"] == "FINNHUB_SECRET"
+                if sym == "NVDA":
+                    return _Resp(
+                        200,
+                        json_body=[
+                            {"datetime": 1797897600, "source": "Reuters", "headline": "NVIDIA announces new data center order"},
+                            {"datetime": 1797811200, "source": "Reuters", "headline": "NVIDIA announces new data center order"},
+                            {"datetime": 1797984000, "source": "Bloomberg", "headline": "NVIDIA raises Q4 shipment guidance"},
+                        ],
+                    )
+                return _Resp(200, json_body=[])
+            # Yahoo Finance RSS fallback for AMD
+            rss = (
+                "<?xml version='1.0' encoding='UTF-8'?><rss><channel>"
+                "<item><title>AMD expands cloud AI partnership</title>"
+                "<pubDate>Tue, 22 Dec 2026 14:30:00 GMT</pubDate></item>"
+                "</channel></rss>"
+            )
+            return _Resp(200, text_body=rss)
+
+    out = fetch_ticker_news_headlines(
+        ["nvda", "AMD", "NVDA"], "2026-12-23", max_items=3, session=_NewsSess(), api_key="FINNHUB_SECRET"
+    )
+    assert len(out["NVDA"]) == 2
+    assert out["NVDA"][0]["headline"] == "NVIDIA raises Q4 shipment guidance"  # newest first, deduped
+    assert out["AMD"][0]["source"] == "Yahoo Finance RSS"
+    assert out["AMD"][0]["date"] == "2026-12-22"
+
+
+def test_batch_section_splitters_handle_delimiters_and_fallback_headers() -> None:
+    secs = _split_marker_sections(
+        "=== PORTFOLIO_ACTION_PLAN ===\nHold NVDA.\n\n=== OPEN_PICKS_CHECK ===\n- NVDA: Quiet.\n",
+        ("PORTFOLIO_ACTION_PLAN", "OPEN_PICKS_CHECK"),
+    )
+    assert secs == {"PORTFOLIO_ACTION_PLAN": "Hold NVDA.", "OPEN_PICKS_CHECK": "- NVDA: Quiet."}
+
+    by_delim = _split_ticker_sections(
+        "=== TICKER: AAA ===\n#### Evidence — AAA\nDROPPED: AAA — weak\n"
+        "=== TICKER: BBB ===\n#### Evidence — BBB\n### [LONG] BBB — Bucket 1 (1-5d)\n",
+        ["AAA", "BBB"],
+    )
+    assert "DROPPED: AAA" in by_delim["AAA"] and "### [LONG] BBB" in by_delim["BBB"]
+
+    by_fallback = _split_ticker_sections(
+        "#### Evidence — AAA\nDROPPED: AAA — weak\n\n#### Evidence — BBB\n### [LONG] BBB — Bucket 1 (1-5d)\n",
+        ["AAA", "BBB"],
+    )
+    assert "DROPPED: AAA" in by_fallback["AAA"] and "### [LONG] BBB" in by_fallback["BBB"]
+
+
+def test_batched_5_call_free_tier_mode_caps_requests_across_all_buckets(tmp_path: Path, monkeypatch) -> None:
+    data_dir = tmp_path / "data"
+    rep_dir = tmp_path / "reports"
+    data_dir.mkdir()
+    rep_dir.mkdir()
+
+    def _mk(ticker: str, bucket: int, direction: str = "LONG") -> dict[str, Any]:
+        return {
+            "ticker": ticker, "direction": direction, "bucket": bucket, "horizon": "1-5d", "score": 80.0 + bucket,
+            "ref_price": 50.0, "entry_low": 49.5, "entry_high": 50.5, "stop_price": 46.0, "target_price": 60.0,
+        }
+
+    (data_dir / "candidates_2026-12-22.json").write_text(
+        json.dumps(
+            {
+                "run_date": "2026-12-22",
+                "macro": {"choppy_regime": False},
+                "buckets": {
+                    "bucket_1": [_mk("B1A", 1), _mk("B1B", 1), _mk("B1C", 1)],
+                    "bucket_2": [_mk("B2A", 2, "SHORT"), _mk("B2B", 2), _mk("B2C", 2)],
+                    "bucket_3": [_mk("B3A", 3), _mk("B3B", 3), _mk("B3C", 3)],
+                    "bucket_4": [_mk("XLE", 4), _mk("SMH", 4), _mk("GLD", 4)],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (data_dir / "positions.csv").write_text("Symbol,Qty\nNVDA,100\n", encoding="utf-8")
+    (data_dir / "portfolio_2026-12-22.json").write_text(
+        json.dumps({"account_label": "Taxable", "summary": {"total_value": 10000}, "core_positions": []}),
+        encoding="utf-8",
+    )
+
+    roles_seen: list[str] = []
+    prompts_seen: list[str] = []
+    cli_cmds: list[list[str]] = []
+
+    def _fake_cli(args: list[Any], check: bool = True) -> tuple[int, str, str]:
+        sa = [str(a) for a in args]
+        cli_cmds.append(sa)
+        cmd = sa[0]
+        if cmd == "ingest":
+            return 0, json.dumps({"universe_scanned": 100, "pass1_ohlcv_loaded": 100}), ""
+        if cmd == "open-picks":
+            return 0, json.dumps({"open_picks": [{"id": 7, "ticker": "NVDA", "direction": "LONG"}]}), ""
+        if cmd == "validate-report":
+            return 0, json.dumps({"ok": True, "cards_checked": 0, "errors": []}), ""
+        if cmd == "notify":
+            return 0, json.dumps({"dry_run": True, "sent": []}), ""
+        return 0, "{}", ""
+
+    class _Resp:
+        def __init__(self, text: str) -> None:
+            self.status_code = 200
+            self._body = {
+                "candidates": [{"content": {"parts": [{"text": text}]}}],
+                "usageMetadata": {"promptTokenCount": 3000, "candidatesTokenCount": 500},
+            }
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._body
+
+    class _BatchSess:
+        def post(self, url: str, **kw: Any) -> _Resp:
+            body = kw["json"]
+            assert "tools" not in body  # free-tier default keeps paid google_search OFF
+            sys_t = body["system_instruction"]["parts"][0]["text"]
+            usr_t = body["contents"][0]["parts"][0]["text"]
+            prompts_seen.append(usr_t)
+            if "PORTFOLIO_ACTION_PLAN" in usr_t:
+                roles_seen.append("combo")
+                return _Resp("=== PORTFOLIO_ACTION_PLAN ===\nHold NVDA.\n\n=== OPEN_PICKS_CHECK ===\n- NVDA: Beat confirmed.\n")
+            if "Adversarial Bull/Bear Debater" in sys_t:
+                roles_seen.append("debate")
+                return _Resp(
+                    "=== TICKER: B1A ===\n#### Adversarial Debate — B1A (Bear Prosecutor)\n- **Debate Verdict**: MINOR\n"
+                    "=== TICKER: B3A ===\n#### Adversarial Debate — B3A (Bear Prosecutor)\n- **Debate Verdict**: MINOR\n"
+                )
+            if "Risk Critic" in sys_t:
+                roles_seen.append("critic")
+                return _Resp("# Equity Pulse Daily Research Brief — 2026-12-22\n\n## Plain-English Summary\nBatch ok.\n\nNo setups passed review today.\n")
+            if "B1A" in usr_t:
+                roles_seen.append("b12")
+                return _Resp(
+                    "=== TICKER: B1A ===\n#### Evidence — B1A\n### [LONG] B1A — Bucket 1 (1-5d)\n- **Plain-English Takeaway**: Good.\n"
+                    "=== TICKER: B1B ===\n#### Evidence — B1B\nDROPPED: B1B — weak\n"
+                    "=== TICKER: B1C ===\n#### Evidence — B1C\nDROPPED: B1C — weak\n"
+                    "=== TICKER: B2A ===\n#### Evidence — B2A\nDROPPED: B2A — weak\n"
+                    "=== TICKER: B2B ===\n#### Evidence — B2B\nDROPPED: B2B — weak\n"
+                    "=== TICKER: B2C ===\n#### Evidence — B2C\nDROPPED: B2C — weak\n"
+                )
+            roles_seen.append("b34")
+            return _Resp(
+                "=== TICKER: B3A ===\n#### Evidence — B3A\n### [LONG] B3A — Bucket 3 (1-6m+)\n- **Plain-English Takeaway**: Value.\n"
+                "=== TICKER: B3B ===\n#### Evidence — B3B\nDROPPED: B3B — weak\n"
+                "=== TICKER: B3C ===\n#### Evidence — B3C\nDROPPED: B3C — weak\n"
+                "=== TICKER: XLE ===\n#### Evidence — XLE\nDROPPED: XLE — weak\n"
+                "=== TICKER: SMH ===\n#### Evidence — SMH\nDROPPED: SMH — weak\n"
+                "=== TICKER: GLD ===\n#### Evidence — GLD\nDROPPED: GLD — weak\n"
+            )
+
+    monkeypatch.setenv("GEMINI_API_KEY", "TEST_KEY")
+    monkeypatch.delenv("EP_CLOUD_ENABLE_SEARCH", raising=False)
+    monkeypatch.setenv("EP_CLOUD_BATCH_MODE", "1")
+    llm = CloudLlmClient("gemini", "TEST_KEY", "gemini-3.5-flash", session=_BatchSess(), retry_sleep=lambda _s: None)
+    fake_news = lambda tickers, as_of: {
+        "B1A": [{"date": "2026-12-22", "source": "Reuters", "headline": "B1A signs major contract"}],
+        "NVDA": [{"date": "2026-12-22", "source": "Bloomberg", "headline": "NVDA shipment beat"}],
+    }
+    res = run_cloud_daily(
+        run_date="2026-12-22",
+        dry_run_notify=True,
+        data_dir=data_dir,
+        reports_dir=rep_dir,
+        llm_client=llm,
+        cli_runner=_fake_cli,
+        news_fetcher=fake_news,
+    )
+    assert res["ok"] is True
+    assert res["batch_mode"] is True
+    assert res["news_grounded_tickers"] == 2
+    # 12 candidates across 4 buckets + portfolio + open picks + debate + critic = ONLY 5 API calls total!
+    assert res["llm_calls"] == 5
+    assert roles_seen == ["combo", "b12", "b34", "debate", "critic"]
+    assert any("B1A signs major contract" in p for p in prompts_seen)
+    assert any("NVDA shipment beat" in p for p in prompts_seen)
+    assert any(c[0] == "mark-picks-checked" and "7" in c for c in cli_cmds)
+
 
 
 
