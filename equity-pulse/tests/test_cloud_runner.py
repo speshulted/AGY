@@ -103,7 +103,7 @@ def test_gemini_client_header_auth_thought_filtering_and_fallback() -> None:
     client = CloudLlmClient("gemini", "MY_SECRET_KEY", "models/bad-model", session=_FallbackSess(), retry_sleep=lambda _s: None)
     out = client.generate("sys", "usr", max_tokens=900)
     assert out == "final brief"
-    assert client.active_model == "gemini-3.8-flash"
+    assert client.active_model == "gemini-3.5-flash"
     assert len(calls) == 2
     assert "models/models/" not in calls[0][0]
 
@@ -129,6 +129,7 @@ def test_gemini_client_discovers_live_models_when_static_models_return_404() -> 
                 {
                     "models": [
                         {"name": "models/gemini-4-helium", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/gemini-3.9-flash-image", "supportedGenerationMethods": ["generateContent"]},
                         {"name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"]},
                         {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
                     ]

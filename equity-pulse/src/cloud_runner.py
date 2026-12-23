@@ -28,7 +28,7 @@ import requests
 
 from src.config import DATA_DIR, REPORTS_DIR, load_env
 
-DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash"
 DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-20250514"
 HORIZON = {1: "1-5d", 2: "2-8w", 3: "1-6m+", 4: "2-8w"}
 
@@ -141,7 +141,7 @@ class CloudLlmClient:
                         raw_name = str(m.get("name") or "").removeprefix("models/")
                         low = raw_name.lower()
                         if not low.startswith("gemini-") or any(
-                            skip in low for skip in ("embedding", "imagen", "veo", "tts", "audio", "live", "robotics", "computer-use")
+                            skip in low for skip in ("embedding", "imagen", "image", "veo", "tts", "audio", "live", "robotics", "computer-use")
                         ):
                             continue
                         ver_m = re.search(r"gemini-(\d+)(?:\.(\d+))?", low)
@@ -220,7 +220,7 @@ class CloudLlmClient:
 
     def generate(self, system_prompt: str, user_prompt: str, *, max_tokens: int = 4096) -> str:
         if self.provider == "gemini":
-            static_fallbacks = ("gemini-3.8-flash", "gemini-2.5-flash")
+            static_fallbacks = ("gemini-3.5-flash", "gemini-3.8-flash", "gemini-2.5-flash")
             candidates: list[str] = []
             for m in (self.active_model, self.model, *static_fallbacks):
                 if m and m not in candidates:
@@ -235,14 +235,14 @@ class CloudLlmClient:
                 if model_name in tried:
                     continue
                 tried.add(model_name)
-                for attempt in (0, 1):
+                for attempt, wait_sec in enumerate((15.0, 35.0, 0.0)):
                     try:
                         return self._gemini_once(model_name, system_prompt, user_prompt, max_tokens)
                     except requests.HTTPError as exc:
                         last_err = exc
                         status = getattr(getattr(exc, "response", None), "status_code", 0)
-                        if status in (429, 503) and attempt == 0:
-                            self._sleep(2.0)
+                        if status in (429, 503) and wait_sec > 0:
+                            self._sleep(wait_sec)
                             continue
                         if status in (400, 404) and not discovered_added:
                             discovered_added = True
@@ -255,7 +255,7 @@ class CloudLlmClient:
                     except requests.RequestException as exc:
                         last_err = RuntimeError(f"Gemini ({model_name}) network error ({type(exc).__name__})")
                         if attempt == 0:
-                            self._sleep(1.5)
+                            self._sleep(2.0)
                             continue
                         break
                     except Exception as exc:
@@ -587,7 +587,8 @@ def run_cloud_daily(
                 llm_errors.append(f"analyst({c['ticker']}): {exc}")
                 return c, False, ""
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as ex:
+        effective_workers = min(max(1, int(max_workers)), 2) if provider == "gemini" else max(1, int(max_workers))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as ex:
             outs = list(ex.map(_run_analyst, written))
         llm_calls += len(written)
         good = [(c, t) for c, ok, t in outs if ok]
@@ -614,7 +615,7 @@ def run_cloud_daily(
 
         debate_by_id: dict[int, str] = {}
         if debate_targets:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as ex:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as ex:
                 for cid, dtxt in ex.map(_run_debater, debate_targets):
                     if dtxt:
                         debate_by_id[cid] = dtxt
