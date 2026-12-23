@@ -46,7 +46,7 @@ jobs:
         working-directory: equity-pulse
         run: python -m pip install -r requirements.txt
 
-      - name: Restore persistent Equity Pulse ledger and state cache
+      - name: Restore fast L1 workflow caches and private alert state
         uses: actions/cache@v4
         with:
           path: |
@@ -68,6 +68,13 @@ jobs:
           key: ep-state-v1-${{ github.ref_name }}-${{ github.run_id }}
           restore-keys: |
             ep-state-v1-${{ github.ref_name }}-
+
+      - name: Pull authoritative Equity Pulse research databases from GitHub Releases
+        working-directory: equity-pulse
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python -m src.cli state-sync pull || true
 
       - name: Run full Equity Pulse cloud daily scan and send Discord brief
         working-directory: equity-pulse
@@ -99,3 +106,56 @@ jobs:
             ARGS="$ARGS --dry-run"
           fi
           python -m src.cli cloud-daily $ARGS
+
+      - name: Pack allowlisted public research databases for release upload
+        if: success() && inputs.smoke != true
+        working-directory: equity-pulse
+        run: python -m src.cli state-sync pack --bundle-dir /tmp/ep-state-bundle
+
+      - name: Stage public research state bundle between jobs
+        if: success() && inputs.smoke != true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ep-state-bundle
+          path: /tmp/ep-state-bundle/*.tar.gz
+          retention-days: 1
+          if-no-files-found: ignore
+
+  publish-state:
+    needs: daily-brief
+    if: success() && inputs.smoke != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install minimal state-sync dependencies
+        run: python -m pip install requests pyyaml python-dotenv
+
+      - name: Download staged public research state bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: ep-state-bundle
+          path: /tmp/ep-state-bundle
+
+      - name: Publish authoritative Equity Pulse research databases to GitHub Releases
+        working-directory: equity-pulse
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BACKUP_FLAG=""
+          if [ "$(date -u +%u)" = "5" ]; then
+            BACKUP_FLAG="--weekly-backup"
+          fi
+          python -m src.state_sync upload-dir --bundle-dir /tmp/ep-state-bundle $BACKUP_FLAG

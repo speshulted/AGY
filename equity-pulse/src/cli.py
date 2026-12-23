@@ -1283,6 +1283,46 @@ def cmd_factor_attribution(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_state_sync(args: argparse.Namespace) -> int:
+    """Pull, pack, upload, or push authoritative public research databases via GitHub Releases."""
+    from src.state_sync import GitHubReleaseStateSync, detect_github_repo, detect_github_token, pack_state_to_dir
+
+    data_dir = Path(args.data_dir) if getattr(args, "data_dir", None) else DATA_DIR
+    if args.action == "pack":
+        if not getattr(args, "bundle_dir", None):
+            print("error: --bundle-dir is required for state-sync pack", file=sys.stderr)
+            return 1
+        out = pack_state_to_dir(data_dir, Path(args.bundle_dir), skip_ohlcv=bool(args.skip_ohlcv))
+        print(json.dumps(out, indent=2))
+        return 0
+
+    repo = detect_github_repo(getattr(args, "repo", None))
+    token = detect_github_token()
+    sync = GitHubReleaseStateSync(repo, token=token)
+    if args.action == "pull":
+        out = sync.pull_state(data_dir, tag=args.tag, skip_ohlcv=bool(args.skip_ohlcv))
+    elif args.action == "upload-dir":
+        if not getattr(args, "bundle_dir", None):
+            print("error: --bundle-dir is required for state-sync upload-dir", file=sys.stderr)
+            return 1
+        out = sync.upload_packed_dir(
+            Path(args.bundle_dir),
+            tag=args.tag,
+            weekly_backup=bool(args.weekly_backup),
+            as_of=_parse_date(args.date) if getattr(args, "date", None) else None,
+        )
+    else:
+        out = sync.push_state(
+            data_dir,
+            tag=args.tag,
+            skip_ohlcv=bool(args.skip_ohlcv),
+            weekly_backup=bool(args.weekly_backup),
+            as_of=_parse_date(args.date) if getattr(args, "date", None) else None,
+        )
+    print(json.dumps(out, indent=2))
+    return 0
+
+
 def cmd_schwab_auth(args: argparse.Namespace) -> int:
     """Complete read-only Charles Schwab OAuth 2.0 3-legged login and store tokens locally (never printed)."""
     from src.ingest.schwab_client import SchwabAuthError, SchwabReadOnlyClient, build_authorize_url
@@ -1851,6 +1891,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_fa.add_argument("--min-samples", type=int, default=3, help="Minimum closed picks per cohort for recommendations")
     p_fa.add_argument("--shadow", action="store_true", help="Analyze shadow_signals instead of live signals")
     p_fa.set_defaults(func=cmd_factor_attribution)
+
+    p_ssync = sub.add_parser("state-sync", help="Pull, pack, upload, or push authoritative public research DBs via GitHub Releases")
+    p_ssync.add_argument("action", choices=["pull", "push", "pack", "upload-dir"], help="Action to run")
+    p_ssync.add_argument("--repo", default=None, help="GitHub owner/repo override (default: GITHUB_REPOSITORY or git origin)")
+    p_ssync.add_argument("--tag", default="ep-state-latest", help="Release tag (default: ep-state-latest)")
+    p_ssync.add_argument("--data-dir", default=None, help="Local data directory override (default: equity-pulse/data)")
+    p_ssync.add_argument("--bundle-dir", default=None, help="Directory for packed .tar.gz bundles (pack / upload-dir)")
+    p_ssync.add_argument("--skip-ohlcv", action="store_true", help="Skip ohlcv_bars.db bundle")
+    p_ssync.add_argument("--weekly-backup", action="store_true", help="Also publish weekly backup release tag (push / upload-dir)")
+    p_ssync.add_argument("--date", default=None, help="As-of date YYYY-MM-DD for weekly backup tag")
+    p_ssync.set_defaults(func=cmd_state_sync)
 
     p_op = sub.add_parser("open-picks", help="List open recorded picks for the daily news check (JSON)")
     p_op.add_argument("--date", default=None)
