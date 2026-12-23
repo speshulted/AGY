@@ -28,7 +28,7 @@ import requests
 
 from src.config import DATA_DIR, REPORTS_DIR, load_env
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-pro"
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-20250514"
 HORIZON = {1: "1-5d", 2: "2-8w", 3: "1-6m+", 4: "2-8w"}
 
@@ -116,12 +116,54 @@ class CloudLlmClient:
         self.timeout = float(timeout)
         self.session = session or requests.Session()
         self._sleep = retry_sleep or time.sleep
+        self._discovered_gemini_models: list[str] | None = None
+
+    def _discover_gemini_models(self) -> list[str]:
+        """Query Google's live `/v1beta/models` catalog once if configured models return 404."""
+        if self._discovered_gemini_models is not None:
+            return self._discovered_gemini_models
+        found: list[str] = []
+        try:
+            get_fn = getattr(self.session, "get", None)
+            if callable(get_fn):
+                resp = get_fn(
+                    "https://generativelanguage.googleapis.com/v1beta/models",
+                    headers={"x-goog-api-key": self.api_key},
+                    timeout=min(self.timeout, 20.0),
+                )
+                if getattr(resp, "status_code", 200) < 400:
+                    models_raw = (resp.json() or {}).get("models") or []
+                    scored: list[tuple[tuple[int, int, int], str]] = []
+                    for m in models_raw:
+                        methods = m.get("supportedGenerationMethods") or []
+                        if "generateContent" not in methods:
+                            continue
+                        raw_name = str(m.get("name") or "").removeprefix("models/")
+                        low = raw_name.lower()
+                        if not low.startswith("gemini-") or any(
+                            skip in low for skip in ("embedding", "imagen", "veo", "tts", "audio", "live", "robotics", "computer-use")
+                        ):
+                            continue
+                        ver_m = re.search(r"gemini-(\d+)(?:\.(\d+))?", low)
+                        major = int(ver_m.group(1)) if ver_m else 0
+                        minor = int(ver_m.group(2) or 0) if ver_m else 0
+                        # Prefer stable flash/pro (non-lite, non-preview bonus handled cleanly)
+                        tier = 2 if ("flash" in low and "lite" not in low) else (3 if "pro" in low else 1)
+                        if "exp" in low or "preview" in low:
+                            tier -= 1
+                        scored.append(((major, minor, tier), raw_name))
+                    scored.sort(key=lambda item: item[0], reverse=True)
+                    found = [name for _, name in scored[:6]]
+        except Exception:
+            found = []
+        self._discovered_gemini_models = found
+        return found
 
     def _gemini_once(self, model_name: str, system_prompt: str, user_prompt: str, max_tokens: int) -> str:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-        # Gemini 2.5 thinking models count reasoning tokens inside maxOutputTokens; keep floor high enough
+        # Modern Gemini thinking models count reasoning tokens inside maxOutputTokens; keep floor high enough
         # so visible Markdown output is never truncated to empty.
-        out_tokens = max(int(max_tokens), 4096) if "2.5" in model_name else int(max_tokens)
+        out_tokens = max(int(max_tokens), 4096)
         body: dict[str, Any] = {
             "system_instruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
@@ -160,10 +202,21 @@ class CloudLlmClient:
 
     def generate(self, system_prompt: str, user_prompt: str, *, max_tokens: int = 4096) -> str:
         if self.provider == "gemini":
-            fallbacks = [m for m in ("gemini-2.5-flash", "gemini-2.0-flash") if m != self.model]
-            candidates = [self.model, *fallbacks] if self.model else fallbacks
+            static_fallbacks = ("gemini-3.8-flash", "gemini-2.5-flash")
+            candidates: list[str] = []
+            for m in (self.active_model, self.model, *static_fallbacks):
+                if m and m not in candidates:
+                    candidates.append(m)
+            tried: set[str] = set()
             last_err: Exception | None = None
-            for model_name in candidates:
+            idx = 0
+            discovered_added = False
+            while idx < len(candidates):
+                model_name = candidates[idx]
+                idx += 1
+                if model_name in tried:
+                    continue
+                tried.add(model_name)
                 for attempt in (0, 1):
                     try:
                         return self._gemini_once(model_name, system_prompt, user_prompt, max_tokens)
@@ -173,8 +226,13 @@ class CloudLlmClient:
                         if status in (429, 503) and attempt == 0:
                             self._sleep(2.0)
                             continue
+                        if status in (400, 404) and not discovered_added:
+                            discovered_added = True
+                            for dm in self._discover_gemini_models():
+                                if dm not in tried and dm not in candidates:
+                                    candidates.append(dm)
                         if status in (400, 404, 429, 503):
-                            break  # try next fallback model
+                            break
                         raise RuntimeError(str(exc)) from None
                     except requests.RequestException as exc:
                         last_err = RuntimeError(f"Gemini ({model_name}) network error ({type(exc).__name__})")

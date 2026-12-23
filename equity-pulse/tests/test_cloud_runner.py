@@ -103,9 +103,45 @@ def test_gemini_client_header_auth_thought_filtering_and_fallback() -> None:
     client = CloudLlmClient("gemini", "MY_SECRET_KEY", "models/bad-model", session=_FallbackSess(), retry_sleep=lambda _s: None)
     out = client.generate("sys", "usr", max_tokens=900)
     assert out == "final brief"
-    assert client.active_model == "gemini-2.5-flash"
+    assert client.active_model == "gemini-3.8-flash"
     assert len(calls) == 2
     assert "models/models/" not in calls[0][0]
+
+
+def test_gemini_client_discovers_live_models_when_static_models_return_404() -> None:
+    class _Resp:
+        def __init__(self, status_code: int, body: dict[str, Any]) -> None:
+            self.status_code = status_code
+            self._body = body
+            self.text = json.dumps(body)
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._body
+
+    class _DiscoverSess:
+        def get(self, url: str, **kw: Any) -> _Resp:
+            assert url.endswith("/v1beta/models")
+            return _Resp(
+                200,
+                {
+                    "models": [
+                        {"name": "models/gemini-4.0-flash", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
+                    ]
+                },
+            )
+
+        def post(self, url: str, **kw: Any) -> _Resp:
+            if "gemini-4.0-flash" in url:
+                return _Resp(200, {"candidates": [{"content": {"parts": [{"text": "discovered ok"}]}}]})
+            return _Resp(404, {"error": {"message": "retired"}})
+
+    client = CloudLlmClient("gemini", "K", "old-model", session=_DiscoverSess(), retry_sleep=lambda _s: None)
+    assert client.generate("sys", "usr") == "discovered ok"
+    assert client.active_model == "gemini-4.0-flash"
 
 
 def test_discord_chunking_and_multipart_attachments(tmp_path: Path, monkeypatch) -> None:
