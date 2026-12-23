@@ -250,6 +250,14 @@ _FIXED_LINE_RE = re.compile(
     re.MULTILINE | re.IGNORECASE,
 )
 _TAKEAWAY_RE = re.compile(r"^[ \t]*[-*][ \t]*\*\*Plain-English Takeaway\*\*.*\n?", re.MULTILINE)
+_TRADE_BLUEPRINT_RE = re.compile(
+    r"^[ \t]*[-*][ \t]*\*\*How to Lay This Trade\b[^\n]*\n(?:[ \t]+[-*][^\n]*\n?)*",
+    re.MULTILINE | re.IGNORECASE,
+)
+_BLUEPRINT_ANCHOR_RE = re.compile(
+    r"^[ \t]*[-*][ \t]*\*\*(?:Risk Flags|How this fails|Squeeze / Upside Hazard)\b",
+    re.MULTILINE | re.IGNORECASE,
+)
 _BULLET_RE = r"^[ \t]*[-*][ \t]*\*\*{label}\*\*:[ \t]*(.*(?:\n[ \t]+\S.*)*)"
 # Figures the code checks against the JSON: the bullets that must come from the screen data alone. Filing and
 # news figures live in Catalyst Check / Forensic Thesis / Evidence, each with its source, and are not checked here.
@@ -292,6 +300,25 @@ def fixed_lines(truth: dict[str, Any]) -> str | None:
     return (f"- **Ref Price**: ${ref:.2f} | **RVOL**: {rv_s} | **Market Cap**: {mc_s}\n"
             f"- **Entry Zone**: ${lo:.2f} - ${hi:.2f} | **Stop Price**: ${stop:.2f} | **Target Price**: ${tgt:.2f} "
             f"(R:R {rr_v:.2f})\n")
+
+
+def trade_blueprint_lines(truth: dict[str, Any]) -> str | None:
+    """Deterministically render `How to Lay This Trade` from `options_playbook` in the screen JSON."""
+    pb = truth.get("options_playbook") or {}
+    steps = pb.get("steps") if isinstance(pb, dict) else None
+    if not steps:
+        return None
+    direction = str(truth.get("direction", "LONG")).upper()
+    if pb.get("available", True):
+        side_word = "Call" if direction == "LONG" else "Put"
+        title = f"How to Lay This Trade ({side_word} Options — Research Blueprint)"
+    else:
+        title = "How to Lay This Trade (Stock Shares)"
+    vehicle = str(pb.get("recommended_vehicle") or "").strip()
+    lines = [f"- **{title}**: {vehicle}" if vehicle else f"- **{title}**:"]
+    for step in steps:
+        lines.append(f"  - {step}")
+    return "\n".join(lines) + "\n"
 
 
 # Kinds of figure (findings 5 and its re-audit, Sol 2026-12-03): a written figure is confirmed only by a JSON value of
@@ -533,6 +560,16 @@ def repair_report(report: str, payload: dict[str, Any], cfg: UniverseConfig | No
                     block += "\n"
                     at = len(block)
                 block = block[:at] + lines + block[at:]
+            bp = trade_blueprint_lines(dict(truth, direction=d))
+            if bp:
+                block = _TRADE_BLUEPRINT_RE.sub("", block)
+                anchor = _BLUEPRINT_ANCHOR_RE.search(block)
+                if anchor:
+                    block = block[:anchor.start()] + bp + block[anchor.start():]
+                else:
+                    if not block.endswith("\n"):
+                        block += "\n"
+                    block = block + bp
             bad = unmatched_figures(block, truth, payload)
             if bad:
                 notes["flagged"][t] = bad

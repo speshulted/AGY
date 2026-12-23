@@ -121,6 +121,12 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           EP_CLOUD_LLM_MODEL: ${{ secrets.EP_CLOUD_LLM_MODEL }}
           EP_CLOUD_ENABLE_SEARCH: ${{ vars.EP_CLOUD_ENABLE_SEARCH || '1' }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          EP_FALLBACK_LLM_URL: ${{ vars.EP_FALLBACK_LLM_URL }}
+          EP_FALLBACK_LLM_MODEL: ${{ vars.EP_FALLBACK_LLM_MODEL }}
+          EP_FALLBACK_LLM_API_KEY: ${{ secrets.EP_FALLBACK_LLM_API_KEY }}
+          EP_ENABLE_GITHUB_MODELS_FALLBACK: ${{ vars.EP_ENABLE_GITHUB_MODELS_FALLBACK || '0' }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           SCHWAB_APP_KEY: ${{ secrets.SCHWAB_APP_KEY }}
           SCHWAB_APP_SECRET: ${{ secrets.SCHWAB_APP_SECRET }}

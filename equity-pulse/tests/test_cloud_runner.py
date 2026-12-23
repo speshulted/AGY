@@ -14,9 +14,11 @@ from src.cloud_runner import (
     compact_candidate_for_llm,
     compact_critic_payload,
     compact_portfolio_for_llm,
+    detect_fallback_llm_config,
     detect_llm_provider,
     dump_compact_json,
     estimate_llm_cost_usd,
+    is_quota_exhausted_error,
     materialize_cloud_data_files,
     run_cloud_daily,
 )
@@ -655,6 +657,185 @@ def test_run_cloud_daily_executes_open_picks_checker(tmp_path: Path, monkeypatch
     report_txt = (rep_dir / "2026-12-22.md").read_text(encoding="utf-8")
     assert "## Open Picks Check" in report_txt
     assert "No thesis-breaking news today." in report_txt
+
+
+def test_digest_pruning_drops_steps_ohlc_empty_and_caps_form4() -> None:
+    cand = {
+        "ticker": "ACME", "direction": "LONG", "bucket": 1, "score": 88.0, "empty_note": "", "missing": None, "flag": False,
+        "options_flow": {"flow_bias": "bullish", "chain_quotes": {"2027-01-15": {"CALL": [{"strike": 50.0}]}}},
+        "options_playbook": {"available": True, "recommended_vehicle": "call_spread", "expiry": "2027-01-15", "steps": ["1. huge step", "2. another step"]},
+        "metrics": {"close": 50.0, "rvol_20d": 2.4, "recent_ohlc": [{"d": f"2026-12-{i:02d}", "c": 50.0} for i in range(1, 21)]},
+        "sec": {
+            "insider_summary": {"discretionary_buys": 7},
+            "form4_transactions": [
+                {"name": f"Ins{i}", "is_discretionary": i < 7, "shares": 1000 * i} for i in range(12)
+            ],
+        },
+    }
+    trimmed = compact_candidate_for_llm(cand)
+    assert "chain_quotes" not in trimmed["options_flow"]
+    assert "steps" not in trimmed["options_playbook"]
+    assert trimmed["options_playbook"]["recommended_vehicle"] == "call_spread"
+    assert "recent_ohlc" not in trimmed["metrics"] and trimmed["metrics"]["close"] == 50.0
+    assert len(trimmed["sec"]["form4_transactions"]) == 5
+    assert all(t["is_discretionary"] for t in trimmed["sec"]["form4_transactions"])
+    assert "empty_note" not in trimmed and "missing" not in trimmed and trimmed["flag"] is False
+    # Original untouched
+    assert len(cand["options_playbook"]["steps"]) == 2 and len(cand["metrics"]["recent_ohlc"]) == 20
+
+
+def test_repair_report_injects_trade_blueprint_deterministically() -> None:
+    from src.validate import repair_report
+
+    payload = {
+        "run_date": "2026-12-22",
+        "macro": {"choppy_regime": False},
+        "buckets": {
+            "bucket_1": [
+                {
+                    "ticker": "ACME", "direction": "LONG", "bucket": 1, "horizon": "1-5d",
+                    "ref_price": 50.0, "entry_low": 49.5, "entry_high": 50.5, "stop_price": 46.0, "target_price": 60.0,
+                    "rvol_20d": 2.5, "market_cap": 1_000_000_000,
+                    "options_playbook": {
+                        "available": True,
+                        "recommended_vehicle": "Vertical Call Spread (2027-01-15 $50/$55)",
+                        "steps": ["1. Check spread liquidity.", "2. Use a Net Debit Limit order in Schwab."],
+                    },
+                }
+            ]
+        },
+    }
+    draft = (
+        "# Equity Pulse Daily Research Brief — 2026-12-22\n\n"
+        "## Investing Recommendations (Long)\n"
+        "### [LONG] ACME — Bucket 1 (1-5d)\n"
+        "- **Plain-English Takeaway**: Strong breakout.\n"
+        "- **How to Lay This Trade (Call Options — Research Blueprint)**: Hallucinated strike $999\n"
+        "  - 1. Wrong step\n"
+        "- **How this fails (Invalidation)**: Break below stop.\n"
+    )
+    repaired, notes = repair_report(draft, payload)
+    assert notes["dropped"] == []
+    assert "Vertical Call Spread (2027-01-15 $50/$55)" in repaired
+    assert "2. Use a Net Debit Limit order in Schwab." in repaired
+    assert "Hallucinated strike $999" not in repaired
+    assert repaired.index("How to Lay This Trade") < repaired.index("How this fails (Invalidation)")
+
+
+def test_gemini_429_quota_circuit_breaker_and_open_weight_fallback(monkeypatch) -> None:
+    assert is_quota_exhausted_error(429, "HTTP 429: You exceeded your current quota, please check your plan and billing details.") is True
+    assert is_quota_exhausted_error(429, "Rate limit exceeded, retry after 10s") is False
+    assert is_quota_exhausted_error(503, "Service unavailable") is False
+
+    monkeypatch.setenv("GROQ_API_KEY", "GROQ_TEST_KEY")
+    monkeypatch.delenv("EP_FALLBACK_LLM_URL", raising=False)
+    fb = detect_fallback_llm_config()
+    assert fb is not None and "groq.com" in fb["url"] and fb["api_key"] == "GROQ_TEST_KEY"
+
+    sleeps: list[float] = []
+    posts: list[str] = []
+
+    class _Resp:
+        def __init__(self, status_code: int, body: dict[str, Any]) -> None:
+            self.status_code = status_code
+            self._body = body
+            self.text = json.dumps(body)
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._body
+
+    class _Sess:
+        def post(self, url: str, **kw: Any) -> _Resp:
+            posts.append(url)
+            if "generativelanguage" in url:
+                return _Resp(429, {"error": {"message": "You exceeded your current quota, please check your plan and billing details."}})
+            return _Resp(
+                200,
+                {
+                    "choices": [{"message": {"content": "open-weight fallback ok"}}],
+                    "usage": {"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1500},
+                },
+            )
+
+    client = CloudLlmClient(
+        "gemini", "GEM_KEY", "gemini-3.5-flash",
+        session=_Sess(), retry_sleep=sleeps.append, fallback_config=fb,
+    )
+    assert client.generate("sys", "usr1", role="analyst") == "open-weight fallback ok"
+    assert client.quota_exhausted is True
+    assert sleeps == []  # circuit breaker fired immediately with zero backoff sleep
+    # Second call bypasses Gemini directly and hits fallback only
+    assert client.generate("sys", "usr2", role="critic") == "open-weight fallback ok"
+    assert sum(1 for u in posts if "generativelanguage" in u) == 1
+    assert sum(1 for u in posts if "groq.com" in u) == 2
+    assert client.usage_summary()["input_tokens"] == 2400
+    assert client.usage_summary()["output_tokens"] == 600
+
+
+def test_run_cloud_daily_skips_stage3_critic_when_all_analysts_drop(tmp_path: Path, monkeypatch) -> None:
+    data_dir = tmp_path / "data"
+    rep_dir = tmp_path / "reports"
+    data_dir.mkdir()
+    rep_dir.mkdir()
+    (data_dir / "candidates_2026-12-22.json").write_text(
+        json.dumps(
+            {
+                "run_date": "2026-12-22",
+                "macro": {"choppy_regime": False},
+                "buckets": {
+                    "bucket_1": [
+                        {
+                            "ticker": "ACME", "direction": "LONG", "bucket": 1, "horizon": "1-5d", "score": 85.0,
+                            "ref_price": 50.0, "entry_low": 49.5, "entry_high": 50.5, "stop_price": 46.0, "target_price": 60.0,
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    repair_args_seen: list[list[str]] = []
+
+    def _fake_cli(args: list[Any], check: bool = True) -> tuple[int, str, str]:
+        str_args = [str(a) for a in args]
+        cmd = str_args[0]
+        if cmd == "ingest":
+            return 0, json.dumps({"universe_scanned": 10, "pass1_ohlcv_loaded": 10}), ""
+        if cmd == "repair-report":
+            repair_args_seen.append(str_args)
+            return 0, "{}", ""
+        if cmd == "validate-report":
+            return 0, json.dumps({"ok": True, "cards_checked": 0, "errors": []}), ""
+        if cmd == "notify":
+            return 0, json.dumps({"dry_run": True, "sent": []}), ""
+        return 0, "{}", ""
+
+    class _DropLlm:
+        def __init__(self) -> None:
+            self.n = 0
+
+        def generate(self, sys_p: str, usr_p: str, max_tokens: int = 2000) -> str:
+            self.n += 1
+            return "#### Evidence — ACME\nDROPPED: ACME — no verified catalyst\n"
+
+    llm = _DropLlm()
+    monkeypatch.setenv("GEMINI_API_KEY", "TEST_KEY")
+    res = run_cloud_daily(
+        run_date="2026-12-22",
+        dry_run_notify=True,
+        data_dir=data_dir,
+        reports_dir=rep_dir,
+        llm_client=llm,
+        cli_runner=_fake_cli,
+    )
+    assert res["ok"] is True and res["outcome"] == "all_rejected"
+    assert llm.n == 1 and res["llm_calls"] == 1  # Stage 3 Critic skipped completely
+    assert any("dropped by analyst" in " ".join(a) for a in repair_args_seen)
+
 
 
 

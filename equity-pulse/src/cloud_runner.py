@@ -32,7 +32,39 @@ from src.config import DATA_DIR, REPORTS_DIR, load_env
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash"
 DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-20250514"
+DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
+DEFAULT_OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct:free"
+DEFAULT_GITHUB_MODELS_MODEL = "Llama-3.3-70B-Instruct"
 HORIZON = {1: "1-5d", 2: "2-8w", 3: "1-6m+", 4: "2-8w"}
+_QUOTA_EXHAUSTED_MARKERS = (
+    "exceeded your current quota",
+    "quota exceeded",
+    "billing details",
+    "resource has been exhausted",
+    "limit: 0",
+    "daily limit",
+)
+
+
+def is_quota_exhausted_error(status: int, message: str) -> bool:
+    """Return True when HTTP 429 indicates hard billing/daily quota exhaustion rather than transient RPM."""
+    if int(status or 0) != 429:
+        return False
+    low = str(message or "").lower()
+    return any(marker in low for marker in _QUOTA_EXHAUSTED_MARKERS)
+
+
+def _prune_empty(obj: Any) -> Any:
+    """Recursively drop None, empty strings, empty lists, and empty dicts while preserving 0 and False."""
+    if isinstance(obj, dict):
+        return {
+            k: _prune_empty(v)
+            for k, v in obj.items()
+            if v is not None and v != "" and v != [] and v != {}
+        }
+    if isinstance(obj, list):
+        return [_prune_empty(x) for x in obj]
+    return obj
 
 
 def estimate_llm_cost_usd(
@@ -53,6 +85,14 @@ def estimate_llm_cost_usd(
     cached_tok = max(0, int(cached_tokens))
     thought_tok = max(0, int(thought_tokens))
     cache_write_tok = max(0, int(cache_creation_tokens))
+
+    if prov == "openai_compat":
+        # Open-weight / local Ollama / GitHub Models / OpenRouter :free endpoints bill $0; hosted Groq Llama ~ $0.59/$0.79
+        if ":free" in low or "ollama" in low or "local" in low:
+            return 0.0
+        in_rate, out_rate = 0.59, 0.79
+        uncached_in = max(0, in_tok - cached_tok)
+        return round((uncached_in * in_rate + cached_tok * in_rate * 0.5 + out_tok * out_rate) / 1_000_000.0, 6)
 
     if prov == "anthropic":
         if "opus" in low:
@@ -87,12 +127,60 @@ def estimate_llm_cost_usd(
 
 
 def compact_candidate_for_llm(cand: dict[str, Any]) -> dict[str, Any]:
-    """Return a copy of one candidate safe for LLM prompts with raw `chain_quotes` stripped."""
+    """Return a compact LLM digest of one candidate: strip raw `chain_quotes`, boilerplate
+    `options_playbook.steps` (injected by Python `repair_report`), raw `metrics.recent_ohlc` bars,
+    excess `sec.form4_transactions` beyond top 5 discretionary filings, and empty/null keys."""
     trimmed = copy.deepcopy(cand)
     opt = trimmed.get("options_flow")
     if isinstance(opt, dict):
         opt.pop("chain_quotes", None)
-    return trimmed
+    pb = trimmed.get("options_playbook")
+    if isinstance(pb, dict):
+        pb.pop("steps", None)
+    met = trimmed.get("metrics")
+    if isinstance(met, dict):
+        met.pop("recent_ohlc", None)
+    sec = trimmed.get("sec")
+    if isinstance(sec, dict) and isinstance(sec.get("form4_transactions"), list):
+        txs = sec["form4_transactions"]
+        disc = [t for t in txs if isinstance(t, dict) and t.get("is_discretionary")]
+        sec["form4_transactions"] = (disc or txs)[:5]
+    return _prune_empty(trimmed)
+
+
+def detect_fallback_llm_config() -> dict[str, str] | None:
+    """Resolve optional open-weight OpenAI-compatible fallback endpoint from environment variables."""
+    load_env()
+    explicit_url = os.environ.get("EP_FALLBACK_LLM_URL", "").strip()
+    if explicit_url:
+        return {
+            "url": explicit_url,
+            "api_key": os.environ.get("EP_FALLBACK_LLM_API_KEY", "").strip(),
+            "model": os.environ.get("EP_FALLBACK_LLM_MODEL", "").strip() or DEFAULT_GROQ_MODEL,
+        }
+    groq_key = os.environ.get("GROQ_API_KEY", "").strip()
+    if groq_key:
+        return {
+            "url": "https://api.groq.com/openai/v1/chat/completions",
+            "api_key": groq_key,
+            "model": os.environ.get("EP_GROQ_MODEL", "").strip() or DEFAULT_GROQ_MODEL,
+        }
+    or_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if or_key:
+        return {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "api_key": or_key,
+            "model": os.environ.get("EP_OPENROUTER_MODEL", "").strip() or DEFAULT_OPENROUTER_MODEL,
+        }
+    gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
+    gh_enabled = os.environ.get("EP_ENABLE_GITHUB_MODELS_FALLBACK", "").strip().lower() in ("1", "true", "yes", "on")
+    if gh_enabled and gh_token:
+        return {
+            "url": "https://models.inference.ai.azure.com/chat/completions",
+            "api_key": gh_token,
+            "model": os.environ.get("EP_GITHUB_MODELS_MODEL", "").strip() or DEFAULT_GITHUB_MODELS_MODEL,
+        }
+    return None
 
 
 def compact_portfolio_for_llm(brief_in: dict[str, Any]) -> dict[str, Any]:
@@ -205,9 +293,13 @@ class CloudLlmClient:
         timeout: float = 120.0,
         session: requests.Session | None = None,
         retry_sleep: Callable[[float], None] | None = None,
+        base_url: str | None = None,
+        fallback_config: dict[str, str] | None = None,
     ) -> None:
         self.provider = provider
         self.api_key = api_key
+        self.base_url = str(base_url or "").strip()
+        self.fallback_config = dict(fallback_config) if fallback_config else None
         clean_model = str(model or "").strip().strip("'\"")
         if provider == "gemini" and clean_model.startswith("models/"):
             clean_model = clean_model[len("models/") :]
@@ -219,6 +311,72 @@ class CloudLlmClient:
         self._discovered_gemini_models: list[str] | None = None
         self._usage_lock = threading.Lock()
         self.usage_records: list[dict[str, Any]] = []
+        self.quota_exhausted: bool = False
+        self.quota_error_message: str | None = None
+
+    def _openai_compat_once(
+        self,
+        url: str,
+        api_key: str,
+        model_name: str,
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int,
+        *,
+        role: str | None = None,
+        ticker: str | None = None,
+    ) -> str:
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        body: dict[str, Any] = {
+            "model": model_name,
+            "temperature": 0.2,
+            "max_tokens": int(max_tokens),
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        try:
+            resp = self.session.post(url, headers=headers, json=body, timeout=self.timeout)
+            status = getattr(resp, "status_code", 200)
+            if status >= 400:
+                msg = ""
+                try:
+                    err_obj = resp.json().get("error") or {}
+                    msg = str(err_obj.get("message") if isinstance(err_obj, dict) else err_obj)[:200]
+                except Exception:
+                    msg = str(getattr(resp, "text", "") or "")[:200]
+                raise RuntimeError(f"OpenAI-compat ({model_name}) HTTP {status}: {msg or 'request failed'}")
+            resp.raise_for_status()
+        except requests.RequestException as exc:
+            raise RuntimeError(f"OpenAI-compat ({model_name}) request failed ({type(exc).__name__})") from None
+        data = resp.json()
+        choices = data.get("choices") or []
+        msg_obj = (choices[0].get("message") or {}) if choices else {}
+        text = str(msg_obj.get("content") or "").strip()
+        if not text:
+            raise RuntimeError(f"OpenAI-compat ({model_name}) returned empty text")
+        usage = data.get("usage") or {}
+        if isinstance(usage, dict):
+            in_tok = int(usage.get("prompt_tokens") or 0)
+            out_tok = int(usage.get("completion_tokens") or 0)
+            details = usage.get("prompt_tokens_details") or {}
+            cached_tok = int(details.get("cached_tokens") or 0) if isinstance(details, dict) else 0
+            tot_tok = int(usage["total_tokens"]) if usage.get("total_tokens") is not None else (in_tok + out_tok)
+            self._record_usage(
+                model_name=model_name,
+                role=role,
+                ticker=ticker,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cached_tokens=cached_tok,
+                total_tokens=tot_tok,
+                provider_override="openai_compat",
+            )
+        self.active_model = model_name
+        return text
 
     def _record_usage(
         self,
@@ -232,14 +390,16 @@ class CloudLlmClient:
         thought_tokens: int = 0,
         cache_creation_tokens: int = 0,
         total_tokens: int | None = None,
+        provider_override: str | None = None,
     ) -> None:
+        prov = provider_override or self.provider
         in_tok = max(0, int(input_tokens))
         out_tok = max(0, int(output_tokens))
         cached_tok = max(0, int(cached_tokens))
         thought_tok = max(0, int(thought_tokens))
         tot_tok = int(total_tokens) if total_tokens is not None else (in_tok + out_tok + thought_tok)
         cost_usd = estimate_llm_cost_usd(
-            self.provider,
+            prov,
             model_name,
             input_tokens=in_tok,
             output_tokens=out_tok,
@@ -249,7 +409,7 @@ class CloudLlmClient:
         )
         rec: dict[str, Any] = {
             "timestamp": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "provider": self.provider,
+            "provider": prov,
             "model": model_name,
             "role": role or "llm",
             "input_tokens": in_tok,
@@ -426,7 +586,29 @@ class CloudLlmClient:
         ticker: str | None = None,
         enable_search: bool = False,
     ) -> str:
+        if self.provider == "openai_compat":
+            if not self.base_url:
+                raise ValueError("OpenAI-compatible provider requires base_url")
+            return self._openai_compat_once(
+                self.base_url, self.api_key, self.model, system_prompt, user_prompt, max_tokens,
+                role=role, ticker=ticker,
+            )
+
         if self.provider == "gemini":
+            with self._usage_lock:
+                already_exhausted = self.quota_exhausted
+                exhausted_msg = self.quota_error_message
+            if already_exhausted:
+                if self.fallback_config:
+                    return self._openai_compat_once(
+                        self.fallback_config["url"],
+                        self.fallback_config.get("api_key", ""),
+                        self.fallback_config["model"],
+                        system_prompt, user_prompt, max_tokens,
+                        role=role, ticker=ticker,
+                    )
+                raise RuntimeError(exhausted_msg or "Gemini quota exhausted (circuit breaker active)")
+
             static_fallbacks = ("gemini-3.5-flash", "gemini-3.8-flash", "gemini-2.5-flash")
             candidates: list[str] = []
             for m in (self.active_model, self.model, *static_fallbacks):
@@ -451,6 +633,19 @@ class CloudLlmClient:
                     except requests.HTTPError as exc:
                         last_err = exc
                         status = getattr(getattr(exc, "response", None), "status_code", 0)
+                        if is_quota_exhausted_error(status, str(exc)):
+                            with self._usage_lock:
+                                self.quota_exhausted = True
+                                self.quota_error_message = str(exc)
+                            if self.fallback_config:
+                                return self._openai_compat_once(
+                                    self.fallback_config["url"],
+                                    self.fallback_config.get("api_key", ""),
+                                    self.fallback_config["model"],
+                                    system_prompt, user_prompt, max_tokens,
+                                    role=role, ticker=ticker,
+                                )
+                            raise RuntimeError(str(exc)) from None
                         if status in (429, 503) and wait_sec > 0:
                             self._sleep(wait_sec)
                             continue
@@ -621,9 +816,15 @@ def run_cloud_daily(
     runner = cli_runner or (lambda a, check=True: _run_cli(a, repo_root=repo, check=check))
 
     provider, api_key, model_id = detect_llm_provider()
+    fallback_cfg = detect_fallback_llm_config()
     llm = llm_client
     if llm is None and provider and api_key and model_id:
-        llm = CloudLlmClient(provider, api_key, model_id)
+        llm = CloudLlmClient(provider, api_key, model_id, fallback_config=fallback_cfg)
+    elif llm is None and fallback_cfg:
+        provider, model_id = "openai_compat", fallback_cfg["model"]
+        llm = CloudLlmClient(
+            "openai_compat", fallback_cfg.get("api_key", ""), fallback_cfg["model"], base_url=fallback_cfg["url"]
+        )
     model_label = f"cloud-{provider}-{model_id}" if (llm is not None and provider) else "cloud-deterministic"
 
     candidates_path = d_dir / f"candidates_{date_str}.json"
@@ -936,29 +1137,23 @@ def run_cloud_daily(
                         debate_by_id[cid] = dtxt
             llm_calls += len(debate_targets)
 
-        # ---- Stage 3: Adversarial Risk Critic ----
-        parts = ["# Analyst write-ups and Stage 2.5 Adversarial Debates\n"]
+        # ---- Stage 3: Adversarial Risk Critic (surviving draft cards only) ----
+        draft_good = [(c, t) for c, t in good if "### [" in t]
+        dropped_by_analyst: list[str] = []
         for c, t in good:
-            b_i = int(c["bucket"])
-            who = "ETF & Multi-Asset Analyst" if b_i == 4 else ("Forensic Fundamental Analyst" if b_i == 3 else "Catalyst & Swing Analyst")
-            dtxt = debate_by_id.get(id(c), "")
-            parts.append(f"\n## {c['ticker']} ({c['direction']}, Bucket {c['bucket']}) — {who}\n{t}\n" + (f"\n{dtxt}\n" if dtxt else ""))
-        writeups = "".join(parts)
+            if "### [" not in t:
+                dm = re.search(r"^DROPPED:\s*(.+)$", t, re.MULTILINE)
+                reason = dm.group(1).strip() if dm else "no draft card produced"
+                dropped_by_analyst.append(f"{c['ticker']} (Bucket {c['bucket']}): dropped by analyst ({reason}).")
 
-        critic_view = compact_critic_payload(payload, {id(c) for c, _ in good})
-        critic_sys = _spec("risk-critic.md") + "\n\n" + rules_text
-        critic_user = (
-            f"Write the complete daily research brief for {date_str} in the exact Markdown format required. "
-            "Output ONLY the Markdown brief (no preamble or code fences). Do not write Ref Price or Entry Zone lines; "
-            "the program inserts them.\n\n# Candidates JSON\n```json\n"
-            + dump_compact_json(critic_view) + "\n```\n\n" + writeups
-        )
         portfolio_file = work_dir / "portfolio_action_plan.md"
         if port_text:
             portfolio_file.write_text(port_text, encoding="utf-8")
-        rejected_lines = [f"{c['ticker']} (Bucket {c['bucket']}): analyst pass failed." for c in failed] + [
-            f"{c['ticker']} (Bucket {c['bucket']}): over daily write-up cap." for c in over
-        ]
+        rejected_lines = (
+            dropped_by_analyst
+            + [f"{c['ticker']} (Bucket {c['bucket']}): analyst pass failed." for c in failed]
+            + [f"{c['ticker']} (Bucket {c['bucket']}): over daily write-up cap." for c in over]
+        )
 
         def _repair_val() -> tuple[bool, dict[str, Any]]:
             rep_args: list[Any] = ["repair-report", "--report", report_path, "--candidates", candidates_path]
@@ -977,38 +1172,68 @@ def run_cloud_daily(
             return rc_v == 0, (_json_tail(v_out) or {"ok": False, "cards_checked": 0, "errors": ["validator failed"]})
 
         ok_val, v_res = False, {}
-        try:
-            draft = _strip_code_fence(_call_llm(critic_sys, critic_user, max_tokens=6000, role="critic"))
-            llm_calls += 1
-            report_path.write_text(draft + "\n", encoding="utf-8")
-            ok_val, v_res = _repair_val()
-            if not ok_val:
-                errs = "\n".join(f"- {e}" for e in v_res.get("errors", []))
-                fixed = _strip_code_fence(
-                    _call_llm(
-                        critic_sys,
-                        f"Fix these validator errors and return ONLY the corrected full Markdown brief:\n{errs}\n\n{draft}",
-                        max_tokens=6000,
-                        role="critic_fix",
-                    )
-                )
-                llm_calls += 1
-                report_path.write_text(fixed + "\n", encoding="utf-8")
-                ok_val, v_res = _repair_val()
-            if not ok_val:
-                validator_errors = [str(e) for e in (v_res.get("errors") or [])[:10]]
-        except Exception as exc:
-            llm_errors.append(f"critic: {exc}")
-            ok_val = False
-
-        if not ok_val:
-            critic_skipped = True
+        if not draft_good:
+            # Skip Stage 3 LLM call completely when every candidate was already dropped or failed in Stage 2.
             report_path.write_text(
-                _plain_page(date_str, "Cloud critic step did not validate cleanly; showing portfolio and regime summary.",
-                            payload, port_text, assessment_text, reminders_text, open_check_text),
+                _plain_page(
+                    date_str,
+                    "Every screened candidate was filtered out during Stage 2 review, so there are no new setups today.",
+                    payload, port_text, assessment_text, reminders_text, open_check_text,
+                ),
                 encoding="utf-8",
             )
+            if failed and not dropped_by_analyst:
+                critic_skipped = True
             ok_val, v_res = _repair_val()
+        else:
+            parts = ["# Analyst write-ups and Stage 2.5 Adversarial Debates (surviving draft cards only)\n"]
+            for c, t in draft_good:
+                b_i = int(c["bucket"])
+                who = "ETF & Multi-Asset Analyst" if b_i == 4 else ("Forensic Fundamental Analyst" if b_i == 3 else "Catalyst & Swing Analyst")
+                dtxt = debate_by_id.get(id(c), "")
+                parts.append(f"\n## {c['ticker']} ({c['direction']}, Bucket {c['bucket']}) — {who}\n{t}\n" + (f"\n{dtxt}\n" if dtxt else ""))
+            writeups = "".join(parts)
+
+            critic_view = compact_critic_payload(payload, {id(c) for c, _ in draft_good})
+            critic_sys = _spec("risk-critic.md") + "\n\n" + rules_text
+            critic_user = (
+                f"Write the complete daily research brief for {date_str} in the exact Markdown format required. "
+                "Output ONLY the Markdown brief (no preamble or code fences). Do not write Ref Price, Entry Zone, "
+                "or How to Lay This Trade lines; the program inserts them deterministically.\n\n# Candidates JSON\n```json\n"
+                + dump_compact_json(critic_view) + "\n```\n\n" + writeups
+            )
+            try:
+                draft = _strip_code_fence(_call_llm(critic_sys, critic_user, max_tokens=6000, role="critic"))
+                llm_calls += 1
+                report_path.write_text(draft + "\n", encoding="utf-8")
+                ok_val, v_res = _repair_val()
+                if not ok_val:
+                    errs = "\n".join(f"- {e}" for e in v_res.get("errors", []))
+                    fixed = _strip_code_fence(
+                        _call_llm(
+                            critic_sys,
+                            f"Fix these validator errors and return ONLY the corrected full Markdown brief:\n{errs}\n\n{draft}",
+                            max_tokens=6000,
+                            role="critic_fix",
+                        )
+                    )
+                    llm_calls += 1
+                    report_path.write_text(fixed + "\n", encoding="utf-8")
+                    ok_val, v_res = _repair_val()
+                if not ok_val:
+                    validator_errors = [str(e) for e in (v_res.get("errors") or [])[:10]]
+            except Exception as exc:
+                llm_errors.append(f"critic: {exc}")
+                ok_val = False
+
+            if not ok_val:
+                critic_skipped = True
+                report_path.write_text(
+                    _plain_page(date_str, "Cloud critic step did not validate cleanly; showing portfolio and regime summary.",
+                                payload, port_text, assessment_text, reminders_text, open_check_text),
+                    encoding="utf-8",
+                )
+                ok_val, v_res = _repair_val()
 
         cards = int(v_res.get("cards_checked") or 0)
 

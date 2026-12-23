@@ -252,12 +252,31 @@ phase("Stage 2: Per-Candidate Analyst Passes & Open-Picks Check")
 sem = asyncio.Semaphore(analyst_concurrency)
 
 
+def _prune_empty(obj):
+    if isinstance(obj, dict):
+        return {k: _prune_empty(v) for k, v in obj.items() if v is not None and v != "" and v != [] and v != {}}
+    if isinstance(obj, list):
+        return [_prune_empty(x) for x in obj]
+    return obj
+
+
 def _compact_cand(c: dict) -> dict:
     trimmed = copy.deepcopy(c)
     opt = trimmed.get("options_flow")
     if isinstance(opt, dict):
         opt.pop("chain_quotes", None)
-    return trimmed
+    pb = trimmed.get("options_playbook")
+    if isinstance(pb, dict):
+        pb.pop("steps", None)
+    met = trimmed.get("metrics")
+    if isinstance(met, dict):
+        met.pop("recent_ohlc", None)
+    sec = trimmed.get("sec")
+    if isinstance(sec, dict) and isinstance(sec.get("form4_transactions"), list):
+        txs = sec["form4_transactions"]
+        disc = [t for t in txs if isinstance(t, dict) and t.get("is_discretionary")]
+        sec["form4_transactions"] = (disc or txs)[:5]
+    return _prune_empty(trimmed)
 
 
 def _compact_json(obj) -> str:
@@ -426,9 +445,16 @@ else:
 
     # -----------------------------------------------------------------------------------------------------------
     phase("Stage 3: Adversarial Risk Critic & Deterministic Validation")
-    # The critic's JSON: only the candidates that got a write-up, with the full scorecard (including the
-    # current-setup lines) minus the figures that judge shorts against holding IWM (fork review item 6).
-    keep = {id(c) for c, _ in good}
+    # The critic's JSON: only candidates that survived Stage 2 with a draft card, with the full scorecard
+    # minus the figures that judge shorts against holding IWM (fork review item 6).
+    draft_good = [(c, t) for c, t in good if "### [" in t]
+    dropped_by_analyst = []
+    for c, t in good:
+        if "### [" not in t:
+            dm = re.search(r"^DROPPED:\s*(.+)$", t, re.MULTILINE)
+            reason = dm.group(1).strip() if dm else "no card written"
+            dropped_by_analyst.append(f"{c['ticker']} (Bucket {c['bucket']}): dropped by the analyst: {reason}")
+    keep = {id(c) for c, _ in draft_good}
     view = dict(payload, buckets={k: [_compact_cand(c) for c in (v or []) if id(c) in keep] for k, v in payload["buckets"].items()})
     sc = json.loads(json.dumps(view.get("scorecard") or {}))
     for entry in (sc.get("buckets") or {}).values():
@@ -444,9 +470,9 @@ else:
     critic_json = work_dir / "critic_view.json"
     critic_json.write_text(_compact_json(view), encoding="utf-8")
 
-    parts = ["# Analyst write-ups\n\nOne per candidate: the analyst's evidence notes, then its draft card "
-             "(or its reason for dropping the candidate).\n"]
-    for c, t in good:
+    parts = ["# Analyst write-ups (surviving draft cards only)\n\nOne per surviving candidate: the analyst's "
+             "evidence notes, draft card, and Stage 2.5 adversarial debate.\n"]
+    for c, t in draft_good:
         b_i = int(c["bucket"])
         who = (
             "ETF & Multi-Asset Analyst"
@@ -459,10 +485,13 @@ else:
     writeups = "".join(parts)
     (work_dir / "analyst_writeups.md").write_text(writeups, encoding="utf-8")
 
-    rejected_lines = [f"{c['ticker']} (Bucket {c['bucket']}): write-up failed (the analyst pass failed twice), so it "
-                      "was not reviewed today." for c in failed]
-    rejected_lines += [f"{c['ticker']} (Bucket {c['bucket']}): not written up: over today's write-up cap "
-                       "(lower screen score)." for c in over]
+    rejected_lines = dropped_by_analyst + [
+        f"{c['ticker']} (Bucket {c['bucket']}): write-up failed (the analyst pass failed twice), so it "
+        "was not reviewed today." for c in failed
+    ] + [
+        f"{c['ticker']} (Bucket {c['bucket']}): not written up: over today's write-up cap "
+        "(lower screen score)." for c in over
+    ]
     open_file = work_dir / "open_picks_check.md"
     open_file.write_text(check_text or "", encoding="utf-8")
     portfolio_file = work_dir / "portfolio_action_plan.md"
@@ -501,8 +530,8 @@ else:
         f"write the final brief to `{report_path}` in the spec's exact format, including `## Plain-English Summary`, "
         "`## Prior-Day Recommendation Accuracy Review` (from `previous_day_accuracy`, including "
         "`closed_since_last_brief`), `## Regime & Scorecard`, `## Investing Recommendations (Long)`, "
-        "`## Short Recommendations` and `## Rejected / Filtered Candidates`. Do not write the Ref Price / Entry Zone "
-        "lines: the program writes them. Return a short summary via finish.\n\n" + writeups
+        "`## Short Recommendations` and `## Rejected / Filtered Candidates`. Do not write the Ref Price, Entry Zone, "
+        "or How to Lay This Trade lines: the program writes them. Return a short summary via finish.\n\n" + writeups
     )
     ok, res, critic_skipped = False, {}, False
     try:
