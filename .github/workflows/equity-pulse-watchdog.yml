@@ -1,0 +1,95 @@
+name: Equity Pulse Watchdog & Self-Improvement
+
+on:
+  schedule:
+    # 9:30 AM EST (14:30 UTC) Monday-Friday — 90 min after the 8:00 AM daily scan
+    - cron: '30 14 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Watchdog mode (smart = 1 daily AI audit + auto-PRs; observe-only = zero-token deterministic checks)'
+        required: false
+        default: 'smart'
+        type: choice
+        options:
+          - smart
+          - observe-only
+      allow_pr:
+        description: 'Allow opening verified Draft PRs on watchdog/* branches (never pushes to main)'
+        required: false
+        default: true
+        type: boolean
+      dry_run:
+        description: 'Skip creating GitHub issues, Draft PRs, and Discord alerts'
+        required: false
+        default: false
+        type: boolean
+
+# Strict least privilege for Watchdog:
+# - Never receives Schwab, brokerage, or personal portfolio secrets.
+# - Code hard-blocks pushing to main or editing .github/, .agents/, scripts/, schwab_client.py, or tests/.
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+  actions: read
+
+concurrency:
+  group: equity-pulse-watchdog
+  cancel-in-progress: false
+
+jobs:
+  watchdog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: equity-pulse/requirements.txt
+
+      - name: Install dependencies
+        working-directory: equity-pulse
+        run: python -m pip install -r requirements.txt
+
+      - name: Pull authoritative public Equity Pulse ledger for attribution checks
+        working-directory: equity-pulse
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python -m src.state_sync pull --skip-ohlcv || true
+
+      - name: Configure git identity for optional watchdog Draft PR branches
+        run: |
+          git config user.name "equity-pulse-watchdog[bot]"
+          git config user.email "equity-pulse-watchdog[bot]@users.noreply.github.com"
+
+      - name: Run Equity Pulse Watchdog & Self-Improvement checks
+        working-directory: equity-pulse
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_ALLOW_PR: ${{ inputs.allow_pr }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          MODE="${INPUT_MODE:-smart}"
+          ARGS=(--mode "$MODE")
+          if [ "${INPUT_ALLOW_PR:-true}" = "true" ]; then
+            ARGS+=(--allow-pr)
+          fi
+          if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          python -m src.watchdog "${ARGS[@]}"

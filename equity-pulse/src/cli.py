@@ -1323,6 +1323,21 @@ def cmd_state_sync(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_watchdog(args: argparse.Namespace) -> int:
+    """Run the Smart Budget Watchdog & Self-Improvement agent."""
+    from src.watchdog import run_watchdog
+
+    out = run_watchdog(
+        as_of=_parse_date(args.date) if getattr(args, "date", None) else None,
+        mode=args.mode,
+        allow_pr=bool(args.allow_pr),
+        dry_run=bool(args.dry_run),
+        repo=getattr(args, "repo", None),
+    )
+    print(json.dumps(out, indent=2, default=str))
+    return 0
+
+
 def cmd_schwab_auth(args: argparse.Namespace) -> int:
     """Complete read-only Charles Schwab OAuth 2.0 3-legged login and store tokens locally (never printed)."""
     from src.ingest.schwab_client import SchwabAuthError, SchwabReadOnlyClient, build_authorize_url
@@ -1908,6 +1923,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_ssync.add_argument("--weekly-backup", action="store_true", help="Also publish weekly backup release tag (push / upload-dir)")
     p_ssync.add_argument("--date", default=None, help="As-of date YYYY-MM-DD for weekly backup tag")
     p_ssync.set_defaults(func=cmd_state_sync)
+
+    p_wd = sub.add_parser("watchdog", help="Run Smart Budget Watchdog & Self-Improvement observer/auto-Draft-PR agent")
+    p_wd.add_argument("--date", default=None, help="As-of date YYYY-MM-DD (default: today)")
+    p_wd.add_argument("--mode", choices=["smart", "observe-only"], default="smart")
+    p_wd.add_argument("--allow-pr", action="store_true", help="Allow opening verified Draft PRs on watchdog/* branches")
+    p_wd.add_argument("--dry-run", action="store_true", help="Skip GitHub writes and Discord alerts")
+    p_wd.add_argument("--repo", default=None, help="GitHub owner/repo override")
+    p_wd.set_defaults(func=cmd_watchdog)
 
     p_op = sub.add_parser("open-picks", help="List open recorded picks for the daily news check (JSON)")
     p_op.add_argument("--date", default=None)
